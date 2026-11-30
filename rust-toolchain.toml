@@ -1,2 +1,8 @@
+# Pins the compiler for everyone, CI included: rustup reads this file whenever
+# `cargo` runs in this directory, so `components` here is what makes an
+# auto-installed channel usable — without it the install is minimal and
+# `cargo fmt` fails with "cargo-fmt is not installed for the toolchain".
 [toolchain]
 channel = "1.99.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
