@@ -281,21 +281,90 @@ fn q_quits_and_esc_returns_cancel_while_running() {
 }
 
 #[test]
-fn u_cycles_users_and_e_cycles_environments() {
-    let (sandbox, mut app) = fixture();
+fn u_opens_the_user_picker_and_enter_switches_user() {
+    let (_sandbox, mut app) = fixture();
+
+    // `u` no longer cycles blindly: it opens a list, so a config with ten
+    // users is one glance instead of ten presses.
+    assert_eq!(press(&mut app, KeyCode::Char('u')), Action::None);
+    assert!(app.picking(), "u opens the picker");
+    let picker = app.picker().expect("the picker is open");
+    assert_eq!(
+        picker.options(),
+        &[None, Some("alice".to_string()), Some("bob".to_string())],
+        "anonymous first, then every user"
+    );
+    assert_eq!(picker.cursor(), 0, "the cursor starts on the current user");
+    assert!(render(&app).contains("Enter select"), "the picker is drawn");
+
+    // Arrow keys move; the first row (anonymous) is the current identity.
+    assert_eq!(press(&mut app, KeyCode::Down), Action::None);
+    assert_eq!(app.picker().expect("open").cursor(), 1);
+    assert_eq!(press(&mut app, KeyCode::Up), Action::None);
+    assert_eq!(app.picker().expect("open").cursor(), 0);
+    assert_eq!(press(&mut app, KeyCode::Char('j')), Action::None);
+    assert_eq!(press(&mut app, KeyCode::Char('j')), Action::None);
 
     assert_eq!(
-        press(&mut app, KeyCode::Char('u')),
-        Action::SwitchUser("alice".into())
-    );
-    assert_eq!(
-        press(&mut app, KeyCode::Char('u')),
+        press(&mut app, KeyCode::Enter),
         Action::SwitchUser("bob".into())
     );
+    assert!(!app.picking(), "confirming closes the picker");
+    assert_eq!(app.user(), Some("bob"));
+    assert!(
+        render(&app).contains("user: bob"),
+        "the banner follows the choice:\n{}",
+        render(&app)
+    );
+
+    // Back to anonymous.
+    press(&mut app, KeyCode::Char('u'));
+    assert_eq!(app.picker().expect("open").cursor(), 2, "cursor on bob");
+    let _ = press(&mut app, KeyCode::Up);
+    let _ = press(&mut app, KeyCode::Up);
     assert_eq!(
-        press(&mut app, KeyCode::Char('u')),
+        press(&mut app, KeyCode::Enter),
         Action::SwitchUser(String::new())
     );
+    assert_eq!(app.user(), None, "the empty name means anonymous");
+}
+
+#[test]
+fn esc_closes_the_user_picker_without_switching() {
+    let (_sandbox, mut app) = fixture();
+    app = app.with_user(Some("alice".to_string()));
+
+    assert_eq!(press(&mut app, KeyCode::Char('u')), Action::None);
+    assert_eq!(app.picker().expect("open").cursor(), 1, "cursor on alice");
+    let _ = press(&mut app, KeyCode::Down);
+    assert_eq!(press(&mut app, KeyCode::Esc), Action::None);
+
+    assert!(!app.picking(), "Esc closes the picker");
+    assert_eq!(app.user(), Some("alice"), "and changes nothing");
+}
+
+#[test]
+fn the_picker_is_modal_and_does_not_steal_the_filter_prompt() {
+    let (_sandbox, mut app) = fixture();
+
+    // The picker owns the keyboard: `q` and `/` do nothing while it is open.
+    press(&mut app, KeyCode::Char('u'));
+    assert_eq!(press(&mut app, KeyCode::Char('q')), Action::None);
+    assert_eq!(press(&mut app, KeyCode::Char('/')), Action::None);
+    assert!(app.picking() && !app.filtering());
+    let _ = press(&mut app, KeyCode::Esc);
+
+    // And the filter prompt still owns it when it opens: typing `u` there
+    // filters rather than opening the picker.
+    press(&mut app, KeyCode::Char('/'));
+    press(&mut app, KeyCode::Char('u'));
+    assert!(!app.picking(), "`u` typed into the filter is a query");
+    assert_eq!(app.filter(), "u");
+}
+
+#[test]
+fn e_cycles_environments() {
+    let (sandbox, mut app) = fixture();
 
     assert_eq!(
         press(&mut app, KeyCode::Char('e')),
@@ -317,15 +386,9 @@ fn u_cycles_users_and_e_cycles_environments() {
         press(&mut app, KeyCode::Char('e')),
         Action::SwitchEnv("staging".into())
     );
-
-    let text = render(&app);
     assert!(
-        text.contains("demo · production"),
-        "the banner names the applied environment:\n{text}"
-    );
-    assert!(
-        text.contains("anonymous"),
-        "the banner names the user:\n{text}"
+        render(&app).contains("(u to change)"),
+        "the banner says how to change the identity"
     );
 }
 

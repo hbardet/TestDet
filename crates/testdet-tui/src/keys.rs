@@ -7,10 +7,13 @@ use crate::app::{Action, App};
 /// Interpret `key` against `app`, applying the state change it can make and
 /// returning the action the caller may forward.
 ///
+/// The user picker is modal: while it is open the arrow keys (or `j`/`k`) move
+/// the cursor, `Enter` adopts the identity and `Esc` closes it untouched.
 /// While the filter prompt is open every printable character is part of the
 /// query — `q` types a `q` instead of quitting — and `Esc` closes the prompt.
 /// Everywhere else: `Enter` runs the selection, `Esc` cancels an in-flight run
-/// (and does nothing when idle), `u` cycles users, `e` switches environments,
+/// (and does nothing when idle), `u` opens the user picker, `e` switches
+/// environments,
 /// `s` stores the response's fields as variables, `c` collapses or expands the
 /// body, `Tab`/`Shift-Tab` cycle the response tabs, `/` opens the filter, `q`
 /// quits, and the arrow keys or `j`/`k` move the cursor.
@@ -23,6 +26,25 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
     {
         return Action::None;
+    }
+
+    if app.picking() {
+        return match key.code {
+            KeyCode::Esc => {
+                app.picker_cancel();
+                Action::None
+            }
+            KeyCode::Enter => app.picker_confirm(),
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.picker_next();
+                Action::None
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.picker_previous();
+                Action::None
+            }
+            _ => Action::None,
+        };
     }
 
     if app.filtering() {
@@ -52,7 +74,10 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         KeyCode::Esc if app.is_running() => Action::Cancel,
         KeyCode::Esc => Action::None,
         KeyCode::Enter => app.begin_run(),
-        KeyCode::Char('u') => Action::SwitchUser(app.cycle_user()),
+        KeyCode::Char('u') => {
+            app.open_user_picker();
+            Action::None
+        }
         KeyCode::Char('e') => Action::SwitchEnv(app.next_env()),
         KeyCode::Char('s') => {
             app.store_selection();

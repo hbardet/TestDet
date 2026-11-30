@@ -10,6 +10,7 @@
 mod app;
 mod body_view;
 mod keys;
+mod picker;
 mod request_pane;
 mod response_pane;
 #[cfg(test)]
@@ -36,6 +37,7 @@ use testdet_core::serde_json::Value;
 
 pub use crate::app::{Action, App};
 pub use crate::body_view::BodyView;
+pub use crate::picker::Picker;
 pub use crate::var_store::{Stored, VarStore};
 
 /// How long the loop waits for a key before draining the driver's events.

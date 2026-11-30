@@ -20,6 +20,7 @@ use testdet_core::serde_json::Value;
 
 use crate::body_view::BodyView;
 use crate::keys;
+use crate::picker::{self, Picker};
 use crate::request_pane;
 use crate::response_pane::{self, Tab};
 use crate::tree;
@@ -88,6 +89,8 @@ pub struct App {
     pub(crate) vars: VarStore,
     /// The redactor every rendered header, cookie and body passes through.
     pub(crate) redactor: Arc<Redactor>,
+    /// The user picker, while `u` has it open.
+    pub(crate) picker: Option<Picker>,
 }
 
 impl App {
@@ -118,6 +121,7 @@ impl App {
             tab: Tab::Body,
             vars: VarStore::new(),
             redactor: Arc::new(Redactor::new()),
+            picker: None,
         }
     }
 
@@ -156,6 +160,7 @@ impl App {
             Layout::vertical([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(right);
         request_pane::draw(self, frame, request);
         response_pane::draw(self, frame, response);
+        picker::draw(self, frame, frame.area());
     }
 
     /// Feed one engine event into the app.
@@ -452,16 +457,56 @@ impl App {
     }
 
     /// Cycle to the next user: anonymous, then each declared user in order.
-    pub(crate) fn cycle_user(&mut self) -> String {
-        let mut names: Vec<Option<String>> = vec![None];
-        names.extend(self.resolved.users.keys().cloned().map(Some));
-        let current = names
-            .iter()
-            .position(|name| *name == self.user)
-            .unwrap_or(0);
-        let next = names[(current + 1) % names.len()].clone();
-        self.user = next.clone();
-        next.unwrap_or_default()
+    pub(crate) fn open_user_picker(&mut self) {
+        let mut options: Vec<Option<String>> = vec![None];
+        options.extend(self.resolved.users.keys().cloned().map(Some));
+        self.picker = Some(Picker::new(options, self.user.as_deref()));
+    }
+
+    /// Move the picker's cursor down one row.
+    pub(crate) fn picker_next(&mut self) {
+        if let Some(picker) = self.picker.as_mut() {
+            picker.next();
+        }
+    }
+
+    /// Move the picker's cursor up one row.
+    pub(crate) fn picker_previous(&mut self) {
+        if let Some(picker) = self.picker.as_mut() {
+            picker.previous();
+        }
+    }
+
+    /// Adopt the row under the cursor as the run's identity and close.
+    ///
+    /// Returns the [`Action::SwitchUser`] the host forwards, with an empty
+    /// name for the anonymous row.
+    pub(crate) fn picker_confirm(&mut self) -> Action {
+        let selected = self.picker.as_ref().and_then(Picker::selected);
+        self.picker = None;
+        self.user = selected.clone();
+        self.status = Some(match &selected {
+            Some(name) => format!("user: {name}"),
+            None => "user: anonymous".to_string(),
+        });
+        Action::SwitchUser(selected.unwrap_or_default())
+    }
+
+    /// Close the picker without changing the identity.
+    pub(crate) fn picker_cancel(&mut self) {
+        self.picker = None;
+    }
+
+    /// The open picker, if `u` opened one.
+    #[must_use]
+    pub fn picker(&self) -> Option<&Picker> {
+        self.picker.as_ref()
+    }
+
+    /// Whether the user picker has the keyboard.
+    #[must_use]
+    pub fn picking(&self) -> bool {
+        self.picker.is_some()
     }
 
     /// The next environment the manifest declares.

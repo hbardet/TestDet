@@ -35,7 +35,10 @@ fn draw_banner(app: &App, frame: &mut Frame<'_>, area: Rect) {
     let status = app.status().unwrap_or_default();
     let text = Text::from(vec![
         Line::from(format!("{name} · {}", app.environment())),
-        Line::from(format!("user: {user}")),
+        Line::from(vec![
+            Span::raw(format!("user: {user}")),
+            Span::styled("  (u to change)", Style::default().fg(Color::DarkGray)),
+        ]),
         Line::from(Span::styled(
             status.to_string(),
             Style::default().fg(Color::DarkGray),
