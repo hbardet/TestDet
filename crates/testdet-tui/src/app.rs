@@ -76,7 +76,6 @@ pub struct App {
     /// The operation currently in flight, once one was started.
     pub(crate) running: Option<String>,
     /// Every event received so far, for Task 21's response viewer.
-    pub(crate) events: Vec<Event>,
     /// The last status line, shown in the banner.
     pub(crate) status: Option<String>,
     /// The last finished outcome, redacted, as the response pane renders it.
@@ -114,7 +113,6 @@ impl App {
             user: None,
             env,
             running: None,
-            events: Vec::new(),
             status: None,
             outcome: None,
             body: None,
@@ -165,8 +163,8 @@ impl App {
 
     /// Feed one engine event into the app.
     ///
-    /// Task 21 reads [`App::events`] to render the response; for now the
-    /// event only drives the in-flight flag and the banner's status line.
+    /// The event drives the in-flight flag, the response pane and the banner;
+    /// nothing keeps a history of it (§7.16).
     pub fn apply_event(&mut self, event: Event) {
         match &event {
             Event::Started { operation, .. } => {
@@ -193,19 +191,20 @@ impl App {
                 self.tab = Tab::Body;
             }
         }
-        self.events.push(event);
     }
 
     /// Apply the config the host re-resolved for the new environment (C2).
     ///
     /// The response pane is cleared: an outcome, its cookies and its
     /// variables all belong to the environment they came from, so showing them
-    /// under the new banner would be a lie.
+    /// under the new banner would be a lie — and sending a token from one
+    /// environment to another is a credential leak (§7.10).
     pub fn apply_resolved(&mut self, resolved: Resolved) {
         self.env = resolved.env_name.clone();
         self.resolved = resolved;
         self.outcome = None;
         self.body = None;
+        self.vars = VarStore::new();
         self.status = Some(format!("environment: {}", self.env));
     }
 
@@ -254,12 +253,6 @@ impl App {
     #[must_use]
     pub fn status(&self) -> Option<&str> {
         self.status.as_deref()
-    }
-
-    /// Every event received so far.
-    #[must_use]
-    pub fn events(&self) -> &[Event] {
-        &self.events
     }
 
     /// The last finished outcome, if any.
@@ -350,8 +343,10 @@ impl App {
     ///
     /// A GraphQL `data` object is unwrapped first — `{"data":{"token":"…"}}`
     /// stores `token`, not `data`. Anything that is not a JSON object is stored
-    /// whole under `response`. Values are stored already redacted: they came
-    /// out of the outcome.
+    /// whole under `response`.
+    ///
+    /// A value that came out censored is not stored: `s` used to keep
+    /// `<NAME>-CENSORED` and send that literal on the next run (§7.12).
     pub(crate) fn store_selection(&mut self) {
         let Some(outcome) = &self.outcome else {
             self.status = Some("nothing to store: no response yet".to_string());
@@ -372,22 +367,31 @@ impl App {
             _ => None,
         };
         let mut stored = 0;
+        let mut censored = 0;
         match payload.unwrap_or(&value) {
             Value::Object(map) => {
                 for (name, value) in map {
+                    if is_censored(value) {
+                        censored += 1;
+                        continue;
+                    }
                     self.vars.store(name, value.clone(), source.clone());
                     stored += 1;
                 }
             }
+            other if is_censored(other) => censored = 1,
             other => {
                 self.vars.store("response", other.clone(), source);
                 stored = 1;
             }
         }
-        self.status = Some(if stored == 0 {
-            "nothing stored: the response has no fields".to_string()
-        } else {
-            format!("stored {stored} variable(s) from {operation}")
+        self.status = Some(match (stored, censored) {
+            (0, 0) => "nothing stored: the response has no fields".to_string(),
+            (0, _) => format!(
+                "nothing stored: {censored} value(s) were censored; capture it in the operation"
+            ),
+            (_, 0) => format!("stored {stored} variable(s) from {operation}"),
+            _ => format!("stored {stored} variable(s), skipped {censored} censored"),
         });
     }
 
@@ -484,6 +488,11 @@ impl App {
     pub(crate) fn picker_confirm(&mut self) -> Action {
         let selected = self.picker.as_ref().and_then(Picker::selected);
         self.picker = None;
+        if selected != self.user {
+            // A value stored for one identity is not that identity's next run
+            // (§7.10).
+            self.vars = VarStore::new();
+        }
         self.user = selected.clone();
         self.status = Some(match &selected {
             Some(name) => format!("user: {name}"),
@@ -613,4 +622,14 @@ fn group_operations(config: &Config) -> Vec<Group> {
             Group { name, operations }
         })
         .collect()
+}
+
+/// Whether `value` (or anything inside it) came out of the redactor censored.
+fn is_censored(value: &Value) -> bool {
+    match value {
+        Value::String(text) => testdet_core::redact::Redactor::is_censored(text),
+        Value::Array(items) => items.iter().any(is_censored),
+        Value::Object(map) => map.values().any(is_censored),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
 }

@@ -106,9 +106,13 @@ impl Outcome {
             if let Some(scrubbed) = scrubbed {
                 self.body = Some(Bytes::from(scrubbed));
             }
+        } else if let Some(body) = &self.body
+            && let Some(scrubbed) = redactor.scrub_bytes(body)
+        {
+            // Not valid UTF-8: the body cannot be parsed as text, but a secret
+            // inside it must still not survive (§7.12).
+            self.body = Some(Bytes::from(scrubbed));
         }
-        // Non-UTF-8 bytes are left untouched: we cannot safely interpret
-        // them as text, so we scrub nothing rather than corrupt them.
     }
 }
 

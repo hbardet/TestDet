@@ -148,8 +148,10 @@ impl Driver for ExecutorDriver {
 
 impl Drop for ExecutorDriver {
     fn drop(&mut self) {
-        // Closing the channel ends the worker's `recv` loop; join so a
-        // half-finished run cannot outlive the UI.
+        // Cancel before joining: the worker is inside a request and would
+        // otherwise hold the quit until the request timeout (§7.10). Closing
+        // the channel then ends its `recv` loop.
+        lock(&self.token).cancel();
         drop(self.commands.take());
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();

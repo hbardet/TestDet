@@ -879,3 +879,216 @@ async fn cancelling_a_run_keeps_the_session_and_its_captures() {
         "no re-login happened: the session itself was never dropped"
     );
 }
+
+/// Finding 2: the `Finished` event is the frontend's only view of a run, so it
+/// must be emitted *after* the capture is registered in the shared redactor.
+/// Before that, a login that captures a token hands the frontend the raw token.
+#[tokio::test]
+async fn a_capture_is_registered_before_the_finished_event_is_emitted() {
+    const TOKEN: &str = "raw-token-value-9000";
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/login/a"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "data": { "login": { "token": TOKEN } } })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/echo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": {} })))
+        .mount(&server)
+        .await;
+
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let resolved = resolved_for(
+        &server.uri(),
+        two_users(),
+        vec![
+            login_op_capturing("loginA", "/login/a"),
+            http_op("echo", "/echo"),
+        ],
+        None,
+    );
+    let ctx = RunContext::new(resolved, Arc::new(Redactor::new())).with_events(Some(sender));
+    let mut store = SessionStore::new(ctx);
+
+    let echo = http_op("echo", "/echo");
+    let _ = execute_for_user(&mut store, Some("alice"), &echo).await;
+
+    // The captured value stays raw in the session: that is what goes on the wire.
+    assert_eq!(store.vars(Some("alice")).get("token"), Some(&json!(TOKEN)));
+
+    let mut finished = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let Event::Finished { outcome } = event {
+            finished.push(serde_json::to_string(&outcome).expect("an outcome serialises"));
+        }
+    }
+
+    assert!(
+        finished.iter().any(|text| text.contains("loginA")),
+        "expected the login run to emit a Finished event: {finished:?}"
+    );
+    for text in &finished {
+        assert!(
+            !text.contains(TOKEN),
+            "a Finished event leaked the captured token: {text}"
+        );
+    }
+}
+
+/// Finding 9: a captured secret that merely *contains* the string `-CENSORED`
+/// is a real secret and must be registered, or it travels on the wire and into
+/// every rendered outcome unredacted. Only the exact marker for that capture is
+/// a redacted value.
+#[tokio::test]
+async fn a_capture_is_registered_unless_it_is_exactly_a_censor_marker() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/login/a"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "login": { "token": "pre-CENSORED-post" } }
+        })))
+        .mount(&server)
+        .await;
+
+    let redactor = Arc::new(Redactor::new());
+    let resolved = resolved_for(
+        &server.uri(),
+        two_users(),
+        vec![login_op_capturing("loginA", "/login/a")],
+        None,
+    );
+    let ctx = RunContext::new(resolved, redactor.clone());
+    let mut store = SessionStore::new(ctx);
+
+    store.ensure(Some("alice")).await.expect("login succeeds");
+
+    assert_eq!(
+        redactor.scrub("pre-CENSORED-post"),
+        "<CAPTURE_TOKEN>-CENSORED",
+        "a captured secret containing `-CENSORED` must still be redacted"
+    );
+}
+
+/// Finding 10: a body that is not valid UTF-8 was left completely untouched, so
+/// a secret inside a binary-ish response reached the terminal and the logs.
+#[tokio::test]
+async fn a_non_utf8_body_is_still_scrubbed() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/blob"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_bytes(
+                [
+                    b"\xff\xfe".as_slice(),
+                    b"super-secret-blob",
+                    b"\xff\xff".as_slice(),
+                ]
+                .concat(),
+            ),
+        )
+        .mount(&server)
+        .await;
+
+    let redactor = Arc::new(Redactor::new());
+    redactor.register("BLOB_SECRET", "super-secret-blob");
+
+    let ctx = RunContext::new(
+        resolved_for(
+            &server.uri(),
+            json!({}),
+            vec![http_op("blob", "/blob")],
+            None,
+        ),
+        redactor,
+    );
+    let mut ctx = ctx;
+    ctx.retain_body = true;
+    let mut store = SessionStore::new(ctx);
+
+    let outcome = execute_for_user(&mut store, None, &http_op("blob", "/blob")).await;
+    let body = outcome.body.expect("the body is retained");
+
+    assert!(
+        !body
+            .windows("super-secret-blob".len())
+            .any(|w| w == b"super-secret-blob"),
+        "a secret survived in a non-UTF-8 body: {body:?}"
+    );
+    assert!(body.starts_with(b"\xff\xfe") && body.ends_with(b"\xff\xff"));
+}
+
+/// Finding 11: a 200 response that is not a GraphQL envelope (an HTML proxy
+/// page) authenticated nobody. It used to count as a successful login.
+#[tokio::test]
+async fn a_login_that_answers_without_a_graphql_envelope_has_not_logged_in() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/login/a"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/html")
+                .set_body_string("<html>gateway</html>"),
+        )
+        .mount(&server)
+        .await;
+
+    let login = operation(json!({
+        "id": "loginA",
+        "request": {
+            "kind": "graphql",
+            "query": "mutation { login { token } }",
+            "path": "/login/a"
+        },
+        "capture": { "token": "data.login.token" }
+    }));
+    let resolved = resolved_for(&server.uri(), two_users(), vec![login], Some("loginA"));
+    let mut store = SessionStore::new(RunContext::new(resolved, Arc::new(Redactor::new())));
+
+    let error = store
+        .ensure(Some("alice"))
+        .await
+        .expect_err("a non-envelope answer is not a login");
+
+    assert_eq!(error.code, codes::E_LOGIN_FAILED);
+    assert!(
+        error.message.contains("envelope"),
+        "the diagnostic must name the reason: {}",
+        error.message
+    );
+}
+
+/// Finding 12: a `token:` whose header name or value is invalid was silently
+/// dropped, and the session was marked logged in — every request then went out
+/// unauthenticated with no hint why.
+#[tokio::test]
+async fn an_invalid_static_token_header_is_a_diagnostic() {
+    let resolved = resolved_for(
+        "http://127.0.0.1:1",
+        json!({
+            "alice": {
+                "token": "abc",
+                "tokenHeader": "not a header"
+            }
+        }),
+        vec![],
+        None,
+    );
+    let mut store = SessionStore::new(RunContext::new(resolved, Arc::new(Redactor::new())));
+
+    let error = store
+        .ensure(Some("alice"))
+        .await
+        .expect_err("an invalid token header cannot be installed");
+
+    assert_eq!(error.code, codes::E_WRONG_TYPE);
+    assert!(
+        error.message.contains("not a header"),
+        "the diagnostic must name the header: {}",
+        error.message
+    );
+}

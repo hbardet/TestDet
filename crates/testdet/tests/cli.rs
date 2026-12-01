@@ -122,3 +122,44 @@ fn tui_with_a_broken_config_exits_one_without_touching_the_terminal() {
         "no ANSI escape may reach the terminal"
     );
 }
+
+/// A stdout that cannot be written (a full disk) must not be reported as
+/// success: the command exits 4 and explains itself on stderr.
+#[cfg(unix)]
+#[test]
+fn validate_that_cannot_write_stdout_exits_with_an_internal_error() {
+    if !std::path::Path::new("/dev/full").exists() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "testdet/testdet.yaml",
+        "version: 1\nname: my-api\ncollections: [users]\n",
+    );
+    write(
+        root.path(),
+        "testdet/users/ok.yaml",
+        "id: ok\nrequest:\n  kind: http\n  method: GET\n  path: /x\n",
+    );
+    // JSON output for a clean config is `[]`, so the write is not zero-length.
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_testdet"))
+        .arg("validate")
+        .arg("--config")
+        .arg(root.path().join("testdet/testdet.yaml"))
+        .arg("--format")
+        .arg("json")
+        .stdout(std::process::Stdio::from(full))
+        .output()
+        .expect("spawn validate against /dev/full");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(4), "stderr: {stderr}");
+    assert!(
+        stderr.contains("could not write the command output"),
+        "one diagnostic line on stderr: {stderr}"
+    );
+}

@@ -239,3 +239,60 @@ fn a_stored_variable_reaches_the_wire_above_operation_vars() {
         );
     }
 }
+
+/// Finding 18: quitting while a request hangs used to join the worker first and
+/// wait the whole request timeout. Drop must cancel, then join.
+#[test]
+fn quitting_while_a_request_hangs_does_not_wait_for_the_timeout() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let server = runtime.block_on(async { MockServer::start().await });
+    // Never answers: the request sits until it is cancelled or times out.
+    runtime.block_on(async {
+        Mock::given(method("GET"))
+            .and(path("/hang"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+            .mount(&server)
+            .await;
+    });
+
+    let (root, loader) = wire_fixture(&server.uri());
+    let write = |relative: &str, content: &str| {
+        let file = root.path().join(relative);
+        fs::create_dir_all(file.parent().expect("has a parent")).expect("create the fixture dir");
+        fs::write(&file, content).expect("write the fixture file");
+    };
+    write(
+        "testdet/ops/hang.yaml",
+        "id: hang\n\
+         request:\n\
+         \x20 kind: http\n\
+         \x20 method: GET\n\
+         \x20 path: /hang\n",
+    );
+    let mut driver = driver(&loader);
+    let mut app = App::new(
+        load_config(&loader).expect("the fixture config loads"),
+        resolve(
+            &load_config(&loader).expect("the fixture config loads"),
+            None,
+            &[],
+        )
+        .expect("the fixture resolves"),
+    );
+    let _ = dispatch(&mut app, Action::Run("hang".to_string()), &mut driver);
+
+    // Give the worker time to enter the request.
+    std::thread::sleep(Duration::from_millis(200));
+
+    let started = Instant::now();
+    drop(driver);
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "quitting cancelled the request instead of waiting for the timeout: {elapsed:?}"
+    );
+}

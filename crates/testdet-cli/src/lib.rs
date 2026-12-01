@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
@@ -118,27 +119,29 @@ struct RunCli {
     no_body: bool,
     /// Request timeout (`30`, `30s` or `500ms`); overrides the config's value.
     #[arg(long, value_name = "DURATION", value_parser = parse_timeout)]
-    timeout: Option<u64>,
+    timeout: Option<Duration>,
 }
 
-/// Parse a `--timeout` argument into whole seconds.
+/// Parse a `--timeout` argument into a [`Duration`].
 ///
 /// §7.15 writes the flag as `--timeout 30s`, so the unit suffix is accepted;
-/// a bare number means seconds, and `ms` must land on a whole number of them.
-fn parse_timeout(raw: &str) -> Result<u64, String> {
+/// a bare number means seconds, and `ms` keeps millisecond precision.
+fn parse_timeout(raw: &str) -> Result<Duration, String> {
     let raw = raw.trim();
-    if let Some(millis) = raw.strip_suffix("ms") {
+    let duration = if let Some(millis) = raw.strip_suffix("ms") {
         let millis = parse_number(millis)
             .ok_or_else(|| format!("expected a number of milliseconds, got `{raw}`"))?;
-        let seconds = millis / 1000;
-        return if seconds == 0 {
-            Err(format!("`{raw}` is shorter than one second"))
-        } else {
-            Ok(seconds)
-        };
+        Duration::from_millis(millis)
+    } else {
+        let number = raw.strip_suffix('s').unwrap_or(raw);
+        let seconds = parse_number(number)
+            .ok_or_else(|| format!("expected a duration such as `30s`, got `{raw}`"))?;
+        Duration::from_secs(seconds)
+    };
+    if duration.is_zero() {
+        return Err(format!("`{raw}` is shorter than one second"));
     }
-    let number = raw.strip_suffix('s').unwrap_or(raw);
-    parse_number(number).ok_or_else(|| format!("expected a duration such as `30s`, got `{raw}`"))
+    Ok(duration)
 }
 
 /// Parse a non-negative integer, rejecting an empty string.
@@ -318,16 +321,27 @@ pub fn run(argv: Vec<OsString>) -> u8 {
 
 /// Write `output` to stdout or stderr and return the exit code.
 fn emit(exit: Exit, output: &str, to_stdout: bool) -> u8 {
-    if to_stdout {
+    let written = if to_stdout {
         let mut stdout = std::io::stdout().lock();
-        let _ = stdout.write_all(output.as_bytes());
-        let _ = stdout.flush();
+        stdout
+            .write_all(output.as_bytes())
+            .and_then(|()| stdout.flush())
     } else {
         let mut stderr = std::io::stderr().lock();
-        let _ = stderr.write_all(output.as_bytes());
-        let _ = stderr.flush();
+        stderr
+            .write_all(output.as_bytes())
+            .and_then(|()| stderr.flush())
+    };
+    match written {
+        Ok(()) => exit.code(),
+        Err(error) => {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "internal error: could not write the command output: {error}"
+            );
+            Exit::Internal.code()
+        }
     }
-    exit.code()
 }
 
 #[cfg(test)]
@@ -336,12 +350,40 @@ mod tests {
 
     #[test]
     fn the_timeout_flag_accepts_seconds_suffixes_and_bare_numbers() {
-        assert_eq!(parse_timeout("30").expect("bare seconds"), 30);
-        assert_eq!(parse_timeout("30s").expect("seconds suffix"), 30);
-        assert_eq!(parse_timeout("1500ms").expect("milliseconds"), 1);
-        assert_eq!(parse_timeout(" 5s ").expect("surrounding space"), 5);
+        assert_eq!(
+            parse_timeout("30").expect("bare seconds"),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            parse_timeout("30s").expect("seconds suffix"),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            parse_timeout("500ms").expect("milliseconds"),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            parse_timeout("1500ms").expect("fractional seconds"),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(
+            parse_timeout(" 5s ").expect("surrounding space"),
+            Duration::from_secs(5)
+        );
         assert!(parse_timeout("0ms").is_err());
         assert!(parse_timeout("soon").is_err());
         assert!(parse_timeout("").is_err());
+    }
+
+    #[test]
+    fn the_timeout_flag_reaches_the_run_command_unchanged() {
+        let cli = Cli::try_parse_from(["testdet", "run", "--timeout", "500ms", "op"])
+            .expect("the timeout parses");
+        match cli.command {
+            Commands::Run(args) => {
+                assert_eq!(args.timeout, Some(Duration::from_millis(500)));
+            }
+            _ => panic!("expected the run subcommand"),
+        }
     }
 }

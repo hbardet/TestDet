@@ -178,6 +178,30 @@ fn a_null_header_removes_an_inherited_one() {
 }
 
 #[test]
+fn a_null_header_removes_an_inherited_one_case_insensitively() {
+    let manifest = manifest_from(json!({
+        "version": 1,
+        "collections": [],
+        "defaultEnvironment": "local",
+        "defaults": { "headers": { "Authorization": "Bearer inherited" } },
+        "environments": {
+            "local": {
+                "baseUrl": "http://localhost:8080",
+                "headers": { "authorization": null }
+            }
+        }
+    }));
+    let config = config_with(manifest, BTreeMap::new(), None);
+    let resolved = resolve(&config, None, &[]).unwrap();
+    let operation = graphql_op(HeaderMap::default(), BTreeMap::new());
+
+    let merged = resolved.headers_for(&operation, None);
+
+    assert_eq!(header(&merged, "Authorization"), None);
+    assert_eq!(header(&merged, "authorization"), None);
+}
+
+#[test]
 fn vars_precedence_is_operation_env_user_then_cli() {
     let manifest = manifest_from(json!({
         "version": 1,

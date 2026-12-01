@@ -54,8 +54,8 @@ pub struct RunArgs {
     pub format: Format,
     /// `--no-body`: do not keep response bodies (`body: null`, size kept).
     pub no_body: bool,
-    /// `--timeout SECONDS`: override the config's request timeout.
-    pub timeout: Option<u64>,
+    /// `--timeout`: override the config's request timeout.
+    pub timeout: Option<Duration>,
 }
 
 /// Run `testdet run`.
@@ -120,8 +120,8 @@ pub fn run(args: RunArgs) -> (Exit, String) {
         .with_retain_body(!args.no_body)
         // No `--verbose` exists in §7.15, so `run` renders outcomes, not events.
         .with_events(None);
-    if let Some(seconds) = args.timeout {
-        ctx.timeout = Duration::from_secs(seconds);
+    if let Some(timeout) = args.timeout {
+        ctx.timeout = timeout;
     }
 
     // One store for the whole run: cookies and captured variables persist

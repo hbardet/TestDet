@@ -322,3 +322,36 @@ fn users_file_is_optional() {
     let config: Config = load_config(&from_cwd(root.path())).unwrap();
     assert!(config.users.is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_nested_collection_directory_is_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TempDir::new().unwrap();
+    write(
+        root.path(),
+        "testdet/testdet.yaml",
+        &manifest_yaml("[operations]"),
+    );
+    let locked = root.path().join("testdet/operations/locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let diagnostics = load_diagnostics(&LoadOptions {
+        config: Some(root.path().join("testdet/testdet.yaml")),
+        cwd: root.path().to_path_buf(),
+        env: None,
+    });
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(diagnostics.has_errors(), "{diagnostics:?}");
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == codes::E_UNKNOWN_FILE
+                && diagnostic.message.contains("could not read directory")
+                && diagnostic.message.contains("locked")
+        }),
+        "{diagnostics:?}"
+    );
+}

@@ -338,7 +338,7 @@ fn scan_collection(
     diagnostics: &mut Diagnostics,
 ) {
     let mut files = Vec::new();
-    collect_yaml_files(dir, &mut files);
+    collect_yaml_files(dir, root_dir, &mut files, diagnostics);
 
     for file in files {
         let doc = match Document::load(&file) {
@@ -404,21 +404,65 @@ fn scan_collection(
 
 /// Recursively collect operation files (`*.yaml`/`*.yml`, case-sensitive,
 /// skipping `users.yaml`) under `dir`, in deterministic sorted order.
-fn collect_yaml_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+///
+/// A directory that cannot be read is an error, never a silent omission.
+/// Symlinked files are followed, symlinked directories are not: the scan must
+/// not loop or escape the collection.
+fn collect_yaml_files(
+    dir: &Path,
+    root_dir: &Path,
+    out: &mut Vec<PathBuf>,
+    diagnostics: &mut Diagnostics,
+) {
+    let read_dir = match std::fs::read_dir(dir) {
+        Ok(read_dir) => read_dir,
+        Err(error) => {
+            diagnostics.push(unreadable_directory(dir, root_dir, &error));
+            return;
+        }
     };
 
-    let mut entries: Vec<_> = entries.flatten().collect();
+    let mut entries = Vec::new();
+    for entry in read_dir {
+        match entry {
+            Ok(entry) => entries.push(entry),
+            Err(error) => {
+                diagnostics.push(unreadable_directory(dir, root_dir, &error));
+            }
+        }
+    }
     entries.sort_by_key(|a| a.file_name());
 
     for entry in entries {
         let path = entry.path();
-        if path.is_dir() {
-            collect_yaml_files(&path, out);
-        } else if path.is_file() && is_operation_file(&path) {
-            out.push(path);
+        match entry.file_type() {
+            Ok(file_type) if file_type.is_dir() => {
+                collect_yaml_files(&path, root_dir, out, diagnostics);
+            }
+            Ok(_) => {
+                let is_file = std::fs::metadata(&path).is_ok_and(|meta| meta.is_file());
+                if is_file && is_operation_file(&path) {
+                    out.push(path);
+                }
+            }
+            Err(error) => diagnostics.push(unreadable_directory(&path, root_dir, &error)),
         }
+    }
+}
+
+/// The one diagnostic for a directory or entry the scan could not read.
+fn unreadable_directory(path: &Path, root_dir: &Path, error: &std::io::Error) -> Diagnostic {
+    Diagnostic {
+        code: codes::E_UNKNOWN_FILE,
+        severity: Severity::Error,
+        file: None,
+        span: None,
+        path: None,
+        message: format!(
+            "could not read directory `{}`: {error}",
+            relative_to_root(path, root_dir)
+        ),
+        hint: None,
     }
 }
 

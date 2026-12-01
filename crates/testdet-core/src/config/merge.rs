@@ -19,7 +19,17 @@ pub(crate) fn merge_headers(base: &mut HeaderMap, overlay: &HeaderMap) {
                 base.0.insert(name.clone(), Some(value.clone()));
             }
             None => {
-                base.0.remove(name);
+                // HTTP header names are case-insensitive, so `authorization:
+                // null` must unset an inherited `Authorization`.
+                let doomed: Vec<String> = base
+                    .0
+                    .keys()
+                    .filter(|existing| existing.eq_ignore_ascii_case(name))
+                    .cloned()
+                    .collect();
+                for existing in doomed {
+                    base.0.remove(&existing);
+                }
             }
         }
     }

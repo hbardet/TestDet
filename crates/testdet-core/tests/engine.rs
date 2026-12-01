@@ -372,3 +372,65 @@ fn header<'a>(outcome: &'a testdet_core::Outcome, name: &str) -> Option<&'a str>
         .find(|(key, _)| key.eq_ignore_ascii_case(name))
         .map(|(_, value)| value.as_str())
 }
+
+/// Finding 6: `--no-body` must not throw away the GraphQL envelope. The auth
+/// retry decision reads `errors[].extensions.code`, so parsing it only when the
+/// body is retained silently disabled the single re-login under `--no-body`.
+#[tokio::test]
+async fn a_graphql_envelope_is_parsed_even_when_the_body_is_not_retained() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "errors": [{ "message": "expired", "extensions": { "code": "UNAUTHENTICATED" } }]
+        })))
+        .mount(&server)
+        .await;
+
+    let mut ctx = context(resolved(&server.uri(), 0));
+    ctx.retain_body = false;
+    let mut store = SessionStore::new(ctx);
+
+    let outcome = execute(&mut store, &bare_graphql_op("me")).await;
+
+    assert_eq!(outcome.graphql_errors.len(), 1, "{outcome:?}");
+    assert!(outcome.body.is_none(), "the body must not be exposed");
+    assert!(!outcome.body_retained);
+}
+
+/// Finding 17: a response nobody asked to keep is drained, not buffered — and
+/// its size is still reported, so `--no-body` stays informative.
+#[tokio::test]
+async fn a_rest_body_is_drained_without_being_retained() {
+    let server = MockServer::start().await;
+    let payload = "x".repeat(1_048_576);
+    Mock::given(method("GET"))
+        .and(path("/big"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(payload))
+        .mount(&server)
+        .await;
+
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let mut ctx = context(resolved(&server.uri(), 0)).with_events(Some(sender));
+    ctx.retain_body = false;
+    let mut store = SessionStore::new(ctx);
+
+    let operation: Operation = serde_json::from_value(json!({
+        "id": "big",
+        "request": { "kind": "http", "method": "GET", "path": "/big" }
+    }))
+    .expect("operation fixture is valid");
+
+    let outcome = execute(&mut store, &operation).await;
+
+    assert_eq!(outcome.status, 200);
+    assert!(outcome.body.is_none(), "the body must not be retained");
+    assert_eq!(outcome.body_size, 1_048_576, "the size is still reported");
+    let received: Vec<u64> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            testdet_core::Event::Received { bytes, .. } => Some(bytes),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(received, vec![1_048_576]);
+}

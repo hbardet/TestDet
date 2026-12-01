@@ -22,6 +22,7 @@ use crate::diagnostic::{Diagnostic, Diagnostics, Severity, codes};
 use crate::events::Event;
 use crate::operation::model::Operation;
 use crate::outcome::Outcome;
+use crate::redact::Redactor;
 use crate::secrets::build_source;
 use crate::template::Resolver;
 
@@ -106,8 +107,13 @@ impl SessionStore {
 
         self.open(user);
 
-        // A static token is a header, not a round-trip.
-        if self.has_static_token(user) {
+        // A static token is a header, not a round-trip — but only once it is a
+        // valid header: silently dropping it sent every request out
+        // unauthenticated with nothing said (F12).
+        if let Some((name, value)) = static_token_header(&self.ctx.resolved, user) {
+            if let Some(diagnostic) = invalid_header(&name, &value) {
+                return Err(diagnostic);
+            }
             self.mark_logged_in(user);
             return Ok(());
         }
@@ -140,11 +146,17 @@ impl SessionStore {
             .run(user, &operation, !operation.capture.is_empty())
             .await;
 
-        // A login that 500s, answers with GraphQL errors or never reaches the
-        // server has not authenticated anyone: do not mark the session, and
-        // let the caller's exit code reflect the diagnostic (§7.7, F3).
-        if !login_succeeded(&outcome) {
-            return Err(login_failure(user, &login_id, &outcome));
+        // A login that 500s, answers with GraphQL errors, answers with
+        // something that is not a GraphQL envelope at all (an HTML proxy
+        // page), or never reaches the server has not authenticated anyone: do
+        // not mark the session, and let the caller's exit code reflect the
+        // diagnostic (§7.7, F3).
+        let graphql = matches!(
+            &operation.request,
+            crate::operation::model::Request::Graphql(_)
+        );
+        if !login_succeeded(&outcome, graphql) {
+            return Err(login_failure(user, &login_id, &outcome, graphql));
         }
 
         self.mark_logged_in(user);
@@ -224,7 +236,7 @@ impl SessionStore {
 
         for (name, value) in &captured {
             if let Value::String(secret) = value
-                && !secret.contains("-CENSORED")
+                && *secret != Redactor::marker_for(&format!("CAPTURE_{}", name.to_uppercase()))
             {
                 self.ctx
                     .redactor
@@ -308,7 +320,14 @@ impl SessionStore {
             self.capture_into(user, &operation.capture, body);
         }
 
+        // Capture, then redact, then emit: the redactor now knows every
+        // captured secret, so the one `Finished` event a frontend sees carries
+        // no raw captured value (F2). Emitting earlier — inside the engine —
+        // leaked a login token that had just been captured.
         outcome.redact(&ctx.redactor);
+        ctx.emit(Event::Finished {
+            outcome: outcome.clone(),
+        });
         outcome
     }
 
@@ -328,7 +347,12 @@ impl SessionStore {
     ) -> Outcome {
         let ctx = self.ctx.clone().with_user(user.map(str::to_string));
         let diagnostics = Diagnostics::from(vec![diagnostic]);
-        crate::engine::failure_outcome(&ctx, operation, &diagnostics)
+        let mut outcome = crate::engine::failure_outcome(&ctx, operation, &diagnostics);
+        outcome.redact(&ctx.redactor);
+        ctx.emit(Event::Finished {
+            outcome: outcome.clone(),
+        });
+        outcome
     }
 
     /// The session's default headers for `user` (empty for no session).
@@ -374,18 +398,6 @@ impl SessionStore {
         if let Some(session) = self.sessions.get_mut(&session_key(user)) {
             session.logged_in = true;
         }
-    }
-
-    /// Whether the user carries a static `token:` (and therefore never needs a
-    /// login round-trip, §7.7).
-    fn has_static_token(&self, user: Option<&str>) -> bool {
-        let Some(spec) = user.and_then(|name| self.ctx.resolved.users.get(name)) else {
-            return false;
-        };
-        spec.token
-            .as_ref()
-            .and_then(|token| token.as_ref())
-            .is_some_and(|token| !token.is_empty())
     }
 
     /// Build a session: its own jar and client, the `token:` header, and the
@@ -478,16 +490,51 @@ fn static_token_header(resolved: &Resolved, user: Option<&str>) -> Option<(Strin
 }
 
 /// Whether a login outcome actually authenticated the user: a 4xx/5xx
-/// status, any GraphQL error, or a transport error means it did not (§7.7).
-fn login_succeeded(outcome: &Outcome) -> bool {
-    outcome.transport_error.is_none() && outcome.status < 400 && outcome.graphql_errors.is_empty()
+/// status, any GraphQL error, a transport error, or (for a GraphQL login) a
+/// body that is not a GraphQL envelope means it did not (§7.7).
+fn login_succeeded(outcome: &Outcome, graphql: bool) -> bool {
+    outcome.transport_error.is_none()
+        && outcome.status < 400
+        && outcome.graphql_errors.is_empty()
+        && (!graphql || outcome.shape == crate::engine::EnvelopeShape::Ok)
+}
+
+/// The diagnostic for a static token header that cannot be installed, in the
+/// same words the engine uses for an operation header.
+fn invalid_header(name: &str, value: &str) -> Option<Diagnostic> {
+    let detail = match HeaderName::from_bytes(name.as_bytes()) {
+        Err(error) => format!("`{name}` is not a valid header name: {error}"),
+        Ok(_) => match HeaderValue::from_str(value) {
+            Err(error) => format!("`{name}` has a value that is not valid in a header: {error}"),
+            Ok(_) => return None,
+        },
+    };
+    Some(Diagnostic {
+        code: codes::E_WRONG_TYPE,
+        severity: Severity::Error,
+        file: None,
+        span: None,
+        path: None,
+        message: detail,
+        hint: Some("fix `token`/`tokenHeader` for this user in testdet/users.yaml".to_string()),
+    })
 }
 
 /// A diagnostic for a login that did not authenticate: it names the user, the
 /// login operation and the status, and never the response body (§7.12).
-fn login_failure(user: Option<&str>, login_id: &str, outcome: &Outcome) -> Diagnostic {
+fn login_failure(
+    user: Option<&str>,
+    login_id: &str,
+    outcome: &Outcome,
+    graphql: bool,
+) -> Diagnostic {
     let detail = if let Some(error) = &outcome.transport_error {
         format!("transport error: {}", error.message)
+    } else if graphql && outcome.shape != crate::engine::EnvelopeShape::Ok {
+        format!(
+            "the login response was not a GraphQL envelope ({:?})",
+            outcome.shape
+        )
     } else if !outcome.graphql_errors.is_empty() {
         let messages = outcome
             .graphql_errors

@@ -49,6 +49,14 @@ impl Sandbox {
              \x20   baseUrl: https://api.example.com\n",
         );
         sandbox.write(
+            "testdet/users.yaml",
+            "users:\n\
+             \x20 alice:\n\
+             \x20   token: alice-token\n\
+             \x20 bob:\n\
+             \x20   token: bob-token\n",
+        );
+        sandbox.write(
             "testdet/users/get-user.yaml",
             "id: getUser\n\
              description: Fetch a user\n\
@@ -558,4 +566,120 @@ fn directory_state(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     }
     files.sort_by(|left, right| left.0.cmp(&right.0));
     files
+}
+
+/// Finding 3: `s` used to store the censored text it drew, so the next run
+/// sent the literal `<NAME>-CENSORED` as a credential.
+#[test]
+fn a_censored_value_is_never_stored() {
+    let mut fixture = fixture("censored");
+    let body = br#"{"data":{"token":"<CAPTURE_TOKEN>-CENSORED","userId":"u_1"}}"#;
+    apply(&mut fixture.app, outcome("getUser", 200, Some(body)));
+
+    assert_eq!(
+        press(&mut fixture.app, KeyCode::Char('s')),
+        Action::StoreVar
+    );
+
+    assert_eq!(
+        fixture.app.vars().get("token"),
+        None,
+        "a censored value must not be stored"
+    );
+    assert_eq!(
+        fixture.app.vars().get("userId"),
+        Some(&json!("u_1")),
+        "the rest of the response is still stored"
+    );
+    assert!(
+        fixture
+            .app
+            .status()
+            .is_some_and(|status| status.contains("censored")),
+        "the banner says why: {:?}",
+        fixture.app.status()
+    );
+}
+
+/// Finding 4: a token stored under one environment must not travel to the
+/// next one.
+#[test]
+fn switching_environment_forgets_stored_vars() {
+    let mut fixture = fixture("env-switch");
+    apply(
+        &mut fixture.app,
+        outcome(
+            "getUser",
+            200,
+            Some(br#"{"data":{"token":"staging-token"}}"#),
+        ),
+    );
+    press(&mut fixture.app, KeyCode::Char('s'));
+    assert_eq!(
+        fixture.app.vars().get("token"),
+        Some(&json!("staging-token"))
+    );
+
+    fixture.app.apply_resolved(fixture.production.clone());
+
+    assert!(
+        fixture.app.vars().is_empty(),
+        "a value from staging must not be sent to production: {:?}",
+        fixture.app.vars().entries()
+    );
+}
+
+/// Finding 4: the same leak across identities.
+#[test]
+fn switching_user_forgets_stored_vars() {
+    let mut fixture = fixture("user-switch");
+    apply(
+        &mut fixture.app,
+        outcome("getUser", 200, Some(br#"{"data":{"token":"alice-token"}}"#)),
+    );
+    press(&mut fixture.app, KeyCode::Char('s'));
+    assert_eq!(fixture.app.vars().get("token"), Some(&json!("alice-token")));
+
+    press(&mut fixture.app, KeyCode::Char('u'));
+    press(&mut fixture.app, KeyCode::Down);
+    let _ = press(&mut fixture.app, KeyCode::Enter);
+
+    assert_eq!(fixture.app.user(), Some("alice"));
+    assert!(
+        fixture.app.vars().is_empty(),
+        "another identity's token is not this run's: {:?}",
+        fixture.app.vars().entries()
+    );
+}
+
+/// Finding 5: `e` mid-run swapped the session under a cancelled request.
+#[test]
+fn a_run_in_flight_refuses_an_environment_switch() {
+    let mut fixture = fixture("busy-env");
+    fixture.app.apply_event(Event::Started {
+        operation: "getUser".to_string(),
+        user: None,
+    });
+
+    assert_eq!(press(&mut fixture.app, KeyCode::Char('e')), Action::None);
+    assert!(
+        fixture
+            .app
+            .status()
+            .is_some_and(|status| status.contains("in flight")),
+        "the banner explains the refusal: {:?}",
+        fixture.app.status()
+    );
+
+    apply(
+        &mut fixture.app,
+        outcome("getUser", 200, Some(br#"{"data":{"user":{"id":"u_1"}}}"#)),
+    );
+    assert!(
+        matches!(
+            press(&mut fixture.app, KeyCode::Char('e')),
+            Action::SwitchEnv(_)
+        ),
+        "an idle UI still switches"
+    );
 }

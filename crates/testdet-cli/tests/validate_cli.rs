@@ -173,6 +173,74 @@ fn env_flag_selects_the_declaration_file() {
 }
 
 #[test]
+fn env_flag_checks_the_selected_environments_secret_source() {
+    unsafe { std::env::remove_var("TESTDET_SELECTED_ENV_SECRET") };
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "testdet/testdet.yaml",
+        "version: 1
+name: my-api
+collections: [ops]
+defaultEnvironment: staging
+environments:
+  staging:
+    baseUrl: https://staging.example.com
+    secrets:
+      source: dotenv
+      file: .env.staging
+  prod:
+    baseUrl: https://prod.example.com
+    secrets:
+      source: dotenv
+      file: .env.prod
+",
+    );
+    for env in ["staging", "prod"] {
+        write(
+            root.path(),
+            &format!("testdet/secrets/{env}.yaml"),
+            "TESTDET_SELECTED_ENV_SECRET:
+  description: selected environment secret
+",
+        );
+    }
+    write(
+        root.path(),
+        "testdet/.env.staging",
+        "TESTDET_SELECTED_ENV_SECRET=staging-value
+",
+    );
+    write(root.path(), "testdet/.env.prod", "");
+    write(
+        root.path(),
+        "testdet/ops/login.yaml",
+        "id: login
+request:
+  kind: http
+  method: GET
+  path: /login/{{env.TESTDET_SELECTED_ENV_SECRET}}
+",
+    );
+    let config = root.path().join("testdet/testdet.yaml");
+
+    let (_, default_output) = validate(Some(config.clone()), Format::Text);
+    assert!(
+        !default_output.contains("W_UNSET_SECRET"),
+        "{default_output}"
+    );
+
+    let (exit, output) = validate::run(ValidateArgs {
+        config: Some(config),
+        format: Format::Text,
+        env: Some("prod".to_string()),
+    });
+    assert_eq!(exit, Exit::Ok);
+    assert!(output.contains("W_UNSET_SECRET"), "{output}");
+    assert!(output.contains("secrets/prod.yaml"), "{output}");
+}
+
+#[test]
 fn ndjson_is_a_usage_error_for_validate() {
     let (_root, config) = build_config(clean_operation(), "upload.yaml");
     let (exit, output) = validate(Some(config), Format::Ndjson);

@@ -317,3 +317,55 @@ fn f4_a_secret_referenced_only_from_users_yaml_is_checked_and_required() {
     assert_eq!(requirement.used_by, vec!["users.yaml".to_string()]);
     assert!(requirements.contains_key("USERS_ONLY_TOKEN"));
 }
+
+#[test]
+fn manifest_and_environment_override_references_are_required() {
+    let names = [
+        "TESTDET_MANIFEST_DEFAULT_SECRET",
+        "TESTDET_MANIFEST_ENV_SECRET",
+        "TESTDET_MANIFEST_USER_SECRET",
+    ];
+    for name in names {
+        unsafe { std::env::set_var(name, "manifest-secret-value") };
+    }
+    let manifest = manifest_from(json!({
+        "version": 1,
+        "collections": [],
+        "defaultEnvironment": "staging",
+        "defaults": {
+            "headers": { "X-Default": "{{env.TESTDET_MANIFEST_DEFAULT_SECRET}}" }
+        },
+        "environments": {
+            "staging": {
+                "baseUrl": "https://staging.example.com",
+                "secrets": { "source": "env" },
+                "vars": { "token": "{{env.TESTDET_MANIFEST_ENV_SECRET}}" },
+                "users": {
+                    "alice": {
+                        "credentials": { "password": "{{env.TESTDET_MANIFEST_USER_SECRET}}" }
+                    }
+                }
+            }
+        }
+    }));
+    let root = TempDir::new().unwrap();
+    let mut config = config_with(manifest, root.path().to_path_buf(), BTreeMap::new(), None);
+    // The environment override merges over a declared user, so `alice` must
+    // exist in users.yaml for the override's credential to be a real surface.
+    config.users.insert(
+        "alice".to_string(),
+        serde_json::from_value(json!({ "credentials": {} })).expect("user fixture is valid"),
+    );
+
+    let requirements = required_vars(&config);
+
+    for name in names {
+        assert!(
+            requirements
+                .get(name)
+                .is_some_and(|requirement| requirement.set),
+            "{name}: {requirements:?}"
+        );
+        unsafe { std::env::remove_var(name) };
+    }
+}

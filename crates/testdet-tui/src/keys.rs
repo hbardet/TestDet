@@ -78,7 +78,17 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) -> Action {
             app.open_user_picker();
             Action::None
         }
-        KeyCode::Char('e') => Action::SwitchEnv(app.next_env()),
+        // Switching re-resolves the config and swaps the session while a
+        // request is in flight: the cancelled run would then report into the
+        // new environment (§7.10).
+        KeyCode::Char('e') => {
+            if app.is_running() {
+                app.report("cannot switch environment while a run is in flight");
+                Action::None
+            } else {
+                Action::SwitchEnv(app.next_env())
+            }
+        }
         KeyCode::Char('s') => {
             app.store_selection();
             Action::StoreVar

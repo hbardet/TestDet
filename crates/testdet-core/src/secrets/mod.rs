@@ -168,9 +168,11 @@ pub fn required_vars_for(config: &Config, env: Option<&str>) -> BTreeMap<String,
 /// duplicated here.
 #[must_use]
 pub fn secret_warnings(config: &Config) -> Diagnostics {
-    let requirements = required_vars_for(config, None);
+    // Check the environment the config was loaded for (`--env`, then the
+    // default), never the default while the user asked about another one.
+    let requirements = required_vars_for(config, Some(&config.secrets_env));
     let dotenv_file = dotenv_file(config);
-    let env = config.manifest.default_environment.clone();
+    let env = Some(config.secrets_env.clone());
     let mut diagnostics = Diagnostics::new();
 
     for (name, requirement) in &requirements {
@@ -315,7 +317,7 @@ fn collect_requirements(config: &Config) -> BTreeMap<String, VarRequirement> {
 /// when that environment declares `source: dotenv`. Used only to name the
 /// origin chain in a warning hint; never read here.
 fn dotenv_file(config: &Config) -> Option<PathBuf> {
-    let env_name = config.manifest.default_environment.as_deref()?;
+    let env_name = config.secrets_env.as_str();
     let environment = config.manifest.environments.get(env_name)?;
     let secrets = environment.secrets.as_ref()?;
     if secrets.source == SourceKind::Dotenv {

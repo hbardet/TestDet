@@ -58,6 +58,10 @@ pub fn crosscheck(config: &Config) -> Diagnostics {
 /// surface, so they agree on this spelling.
 pub const USERS_SURFACE: &str = "users.yaml";
 
+/// The `used_by` owner recorded for a reference made from `testdet.yaml`
+/// itself (manifest defaults and environment headers/vars).
+pub const MANIFEST_SURFACE: &str = "testdet.yaml";
+
 /// One template-bearing surface of the config: the synthetic JSON document to
 /// scan, the owner named in diagnostics, the file it was declared in and the
 /// document-path prefix for its fields.
@@ -101,6 +105,34 @@ pub(crate) fn reference_surfaces(config: &Config) -> Vec<ReferenceSurface> {
                 value: user_surface(user),
             });
         }
+    }
+
+    // Manifest defaults and environment overrides carry templates too. A
+    // secret used only here must still be declared, required and redacted.
+    let manifest_file = config.root_dir.join("testdet.yaml");
+    if !config.manifest.defaults.headers.0.is_empty() {
+        surfaces.push(ReferenceSurface {
+            owner: MANIFEST_SURFACE.to_string(),
+            file: Some(manifest_file.clone()),
+            path_prefix: "defaults.".to_string(),
+            value: serde_json::json!({ "headers": headers_object(&config.manifest.defaults.headers) }),
+        });
+    }
+    for (env_name, environment) in &config.manifest.environments {
+        let mut doc = serde_json::Map::new();
+        doc.insert("headers".to_string(), headers_object(&environment.headers));
+        if !environment.vars.is_empty() {
+            doc.insert("vars".to_string(), json_object(&environment.vars));
+        }
+        for (user_name, user) in &environment.users {
+            doc.insert(format!("users.{user_name}"), user_surface(user));
+        }
+        surfaces.push(ReferenceSurface {
+            owner: MANIFEST_SURFACE.to_string(),
+            file: Some(manifest_file.clone()),
+            path_prefix: format!("environments.{env_name}."),
+            value: Value::Object(doc),
+        });
     }
 
     surfaces
@@ -275,6 +307,11 @@ fn check_session(
     let Token::Session(name) = &reference.token else {
         return;
     };
+    // Environment/manifest surfaces are not tied to an operation, so a
+    // `{{session.x}}` there is resolved at run time, not statically.
+    if owner == MANIFEST_SURFACE {
+        return;
+    }
     // Effective login id per user: `user.login` overrides `defaultLogin`.
     let mut login_users: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (user_name, user) in &config.users {

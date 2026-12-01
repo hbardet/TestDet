@@ -210,23 +210,28 @@ pub(crate) async fn execute_with_session(
         }
     };
 
-    let mut outcome = send(ctx, request, client).await;
+    // A GraphQL envelope carries the auth-failure codes a login depends on, so
+    // its body is read even under `--no-body` and dropped again below (§7.9).
+    let graphql = matches!(&operation.request, Request::Graphql(_));
+    let mut outcome = send(ctx, request, client, graphql || ctx.retain_body).await;
     outcome.operation = operation.id.clone();
 
-    if matches!(&operation.request, Request::Graphql(_))
-        && let Some(body) = &outcome.body
-    {
+    if graphql && let Some(body) = &outcome.body {
         let (errors, shape) = read_envelope(body);
         outcome.graphql_errors = errors;
         outcome.shape = shape;
     }
 
+    if !ctx.retain_body {
+        outcome.body = None;
+        outcome.body_retained = false;
+    }
+
     // The outcome is deliberately left unredacted here: the session store
-    // captures `{{session.*}}` values from the raw response, then redacts.
-    // `Finished` is scrubbed inside [`RunContext::emit`] (§7.12).
-    ctx.emit(Event::Finished {
-        outcome: outcome.clone(),
-    });
+    // captures `{{session.*}}` values from the raw response, then redacts and
+    // emits the one `Finished` event for this run (§7.12). Emitting it here
+    // would hand the frontend a body whose captured secrets are not yet
+    // registered in the redactor (F2).
     outcome
 }
 
@@ -397,6 +402,9 @@ fn prepare_rest_multipart(
 ) -> MultipartPlan {
     let mut text: BTreeMap<String, String> = BTreeMap::new();
     let mut files: Vec<FilePart> = Vec::new();
+    // Declared files already sent by an explicit field reference. Compared by
+    // spec name, not field name: a field may rename the file (`doc`).
+    let mut consumed: Vec<String> = Vec::new();
 
     for (name, value) in fields {
         let Some(spec_name) = whole_file_ref(value) else {
@@ -408,6 +416,7 @@ fn prepare_rest_multipart(
         let Some(spec) = resolver.files.get(&spec_name) else {
             continue;
         };
+        consumed.push(spec_name.clone());
         if spec.encoding == FileEncoding::Base64 {
             diagnostics.push(Diagnostic {
                 code: codes::E_WRONG_TYPE,
@@ -439,7 +448,7 @@ fn prepare_rest_multipart(
     // uploaded, keyed by its own name — that is the field name in the common
     // case (`files: {avatar: …}` sends field `avatar`).
     for (name, spec) in resolver.files {
-        if files.iter().any(|part| &part.path == name) || text.contains_key(name) {
+        if consumed.contains(name) || text.contains_key(name) {
             continue;
         }
         if spec.encoding == FileEncoding::Base64 {
@@ -780,7 +789,12 @@ fn type_name(value: &Value) -> &'static str {
 /// Send a prepared request through `client`, retrying transport failures at
 /// most `resolved.retries` times, 100 ms apart. A 4xx/5xx response is never
 /// retried.
-async fn send(ctx: &RunContext, request: PreparedRequest, client: &reqwest::Client) -> Outcome {
+async fn send(
+    ctx: &RunContext,
+    request: PreparedRequest,
+    client: &reqwest::Client,
+    keep_body: bool,
+) -> Outcome {
     let started = Instant::now();
 
     let mut attempt = 0;
@@ -799,7 +813,7 @@ async fn send(ctx: &RunContext, request: PreparedRequest, client: &reqwest::Clie
             bytes: request.body.as_ref().map_or(0, |body| body.len() as u64),
         });
 
-        match send_once(ctx, client, &request, started).await {
+        match send_once(ctx, client, &request, started, keep_body).await {
             Ok(outcome) => return outcome,
             Err((kind, message)) => {
                 if is_retryable(&kind) && attempt < ctx.resolved.retries {
@@ -819,6 +833,7 @@ async fn send_once(
     client: &reqwest::Client,
     request: &PreparedRequest,
     started: Instant,
+    keep_body: bool,
 ) -> Result<Outcome, (TransportKind, String)> {
     let wire = build_wire_request(client, request)?;
 
@@ -834,15 +849,10 @@ async fn send_once(
     let headers = response_headers(response.headers());
     let cookies = response_cookies(response.headers(), &request.url);
 
-    let body = tokio::select! {
-        biased;
-        _ = ctx.cancel.cancelled() => {
-            return Err((TransportKind::Cancelled, "cancelled".to_string()));
-        }
-        body = response.bytes() => body.map_err(classify)?,
-    };
-
-    let body_size = body.len() as u64;
+    // A body nobody asked for (`--no-body` with no capture and, for REST, no
+    // envelope to parse) is drained chunk by chunk and dropped: reading it
+    // whole buffered a multi-megabyte response only to throw it away (§7.9).
+    let (body, body_size) = read_body(ctx, response, keep_body).await?;
     let elapsed = started.elapsed();
     ctx.emit(Event::Received {
         status,
@@ -857,7 +867,7 @@ async fn send_once(
         status,
         headers,
         cookies,
-        body: ctx.retain_body.then_some(body),
+        body: keep_body.then_some(body).flatten(),
         body_retained: ctx.retain_body,
         body_size,
         graphql_errors: Vec::new(),
@@ -869,6 +879,36 @@ async fn send_once(
         transport_error: None,
         shape: EnvelopeShape::Ok,
     })
+}
+
+/// Read the response body, keeping it only when `keep`.
+///
+/// The size is always reported, so `--no-body` still shows the byte count
+/// while nothing is buffered. The wait stays cancellable between chunks.
+async fn read_body(
+    ctx: &RunContext,
+    mut response: reqwest::Response,
+    keep: bool,
+) -> Result<(Option<bytes::Bytes>, u64), (TransportKind, String)> {
+    let mut kept: Option<Vec<u8>> = keep.then(Vec::new);
+    let mut size = 0u64;
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => {
+                return Err((TransportKind::Cancelled, "cancelled".to_string()));
+            }
+            chunk = response.chunk() => chunk.map_err(classify)?,
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
+        size += chunk.len() as u64;
+        if let Some(buffer) = &mut kept {
+            buffer.extend_from_slice(&chunk);
+        }
+    }
+    Ok((kept.map(bytes::Bytes::from), size))
 }
 
 /// Turn a [`PreparedRequest`] into a `reqwest::Request`, applying the body's
@@ -1162,9 +1202,6 @@ pub(crate) fn failure_outcome_with_kind(
     };
 
     outcome.redact(&ctx.redactor);
-    ctx.emit(Event::Finished {
-        outcome: outcome.clone(),
-    });
     outcome
 }
 

@@ -126,6 +126,24 @@ fn rest_upload(headers: HeaderMap) -> Operation {
     }
 }
 
+/// A REST multipart upload with an explicit body field map.
+fn rest_multipart(body: BTreeMap<String, String>, files: BTreeMap<String, FileSpec>) -> Operation {
+    Operation {
+        id: "uploadRest".to_string(),
+        description: None,
+        tags: Vec::new(),
+        request: OperationRequest::Http(HttpRequest {
+            method: "POST".to_string(),
+            path: "/upload".to_string(),
+            body: Some(Body::Multipart(body)),
+            headers: HeaderMap::default(),
+        }),
+        vars: BTreeMap::new(),
+        files,
+        capture: BTreeMap::new(),
+    }
+}
+
 fn store(resolved: Arc<Resolved>) -> SessionStore {
     SessionStore::new(RunContext::new(resolved, Arc::new(Redactor::new())))
 }
@@ -353,6 +371,114 @@ async fn rest_multipart_maps_files_by_field_name() {
     assert_eq!(file.body, avatar_bytes(), "the file is keyed by field name");
     assert_eq!(file.filename.as_deref(), Some("avatar.png"));
     assert_eq!(file.content_type.as_deref(), Some("image/png"));
+}
+
+#[tokio::test]
+async fn rest_multipart_uploads_a_renamed_file_only_under_the_field_that_references_it() {
+    let server = MockServer::start().await;
+    serve(&server, "/upload").await;
+
+    let operation = rest_multipart(
+        BTreeMap::from([("doc".to_string(), "{{file.upload}}".to_string())]),
+        BTreeMap::from([(
+            "upload".to_string(),
+            file_spec("fixtures/avatar.png", FileEncoding::Multipart),
+        )]),
+    );
+    let mut store = store(resolved_for(&server.uri(), fixtures_root()));
+    let outcome = execute(&mut store, &operation).await;
+    assert!(outcome.transport_error.is_none());
+
+    let requests = requests_to(&server, "/upload").await;
+    let content_type = requests[0]
+        .headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .expect("a multipart content type");
+    let parts = parse_multipart(content_type, &requests[0].body);
+    assert_eq!(
+        parts
+            .iter()
+            .map(|part| part.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["doc"],
+        "the declared file must not be sent a second time under its own name"
+    );
+    assert_eq!(part(&parts, "doc").body, avatar_bytes());
+}
+
+#[tokio::test]
+async fn rest_multipart_uploads_a_file_once_per_explicit_field_reference() {
+    let server = MockServer::start().await;
+    serve(&server, "/upload").await;
+
+    let operation = rest_multipart(
+        BTreeMap::from([
+            ("a".to_string(), "{{file.upload}}".to_string()),
+            ("b".to_string(), "{{file.upload}}".to_string()),
+        ]),
+        BTreeMap::from([(
+            "upload".to_string(),
+            file_spec("fixtures/avatar.png", FileEncoding::Multipart),
+        )]),
+    );
+    let mut store = store(resolved_for(&server.uri(), fixtures_root()));
+    let outcome = execute(&mut store, &operation).await;
+    assert!(outcome.transport_error.is_none());
+
+    let requests = requests_to(&server, "/upload").await;
+    let content_type = requests[0]
+        .headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .expect("a multipart content type");
+    let parts = parse_multipart(content_type, &requests[0].body);
+    assert_eq!(
+        parts
+            .iter()
+            .map(|part| part.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a", "b"],
+        "both explicit references are honoured, no fallback part"
+    );
+    assert_eq!(part(&parts, "a").body, avatar_bytes());
+    assert_eq!(part(&parts, "b").body, avatar_bytes());
+}
+
+#[tokio::test]
+async fn rest_multipart_still_uploads_an_unreferenced_declared_file_once() {
+    let server = MockServer::start().await;
+    serve(&server, "/upload").await;
+
+    let operation = rest_multipart(
+        BTreeMap::from([("note".to_string(), "hello".to_string())]),
+        BTreeMap::from([(
+            "upload".to_string(),
+            file_spec("fixtures/avatar.png", FileEncoding::Multipart),
+        )]),
+    );
+    let mut store = store(resolved_for(&server.uri(), fixtures_root()));
+    let outcome = execute(&mut store, &operation).await;
+    assert!(outcome.transport_error.is_none());
+
+    let requests = requests_to(&server, "/upload").await;
+    let content_type = requests[0]
+        .headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .expect("a multipart content type");
+    let parts = parse_multipart(content_type, &requests[0].body);
+    let mut names = parts
+        .iter()
+        .map(|part| part.name.as_str())
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        vec!["note", "upload"],
+        "an unreferenced declared file keeps its own field name"
+    );
+    assert_eq!(part(&parts, "upload").body, avatar_bytes());
 }
 
 #[tokio::test]

@@ -339,12 +339,13 @@ fn view_text(value: &ViewValue, redactor: &Redactor) -> String {
         Some(resolved) => {
             let rendered = var_text(resolved, redactor);
             if template.contains("{{") && rendered != *template {
-                format!("{template} ({rendered})")
+                format!("{} ({rendered})", redactor.scrub(template))
             } else {
                 rendered
             }
         }
-        None => format!("{template} (unresolved)"),
+        // The template may embed a literal secret value; scrub before printing.
+        None => format!("{} (unresolved)", redactor.scrub(template)),
     }
 }
 

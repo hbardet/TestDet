@@ -136,6 +136,60 @@ impl Redactor {
         out
     }
 
+    /// Replace every registered secret in raw bytes, returning `None` when
+    /// nothing changed.
+    ///
+    /// A body that is not valid UTF-8 cannot be parsed as text, but a secret
+    /// inside it must not survive: scrubbing is byte-level, longest needle
+    /// first, and every byte outside a match is copied through unchanged
+    /// (§7.12).
+    #[must_use]
+    pub fn scrub_bytes(&self, data: &[u8]) -> Option<Vec<u8>> {
+        let guard = read_lock(&self.0);
+        let mut patterns: Vec<&Pattern> = guard.patterns.iter().collect();
+        patterns.sort_by_key(|pattern| std::cmp::Reverse(pattern.needle.len()));
+
+        let mut out = data.to_vec();
+        let mut changed = false;
+        for pattern in patterns {
+            let needle = pattern.needle.as_bytes();
+            if needle.is_empty() || !out.windows(needle.len()).any(|w| w == needle) {
+                continue;
+            }
+            let tag = replacement_tag(&pattern.name);
+            let mut replaced = Vec::with_capacity(out.len());
+            let mut index = 0;
+            while index < out.len() {
+                if out[index..].starts_with(needle) {
+                    replaced.extend_from_slice(tag.as_bytes());
+                    index += needle.len();
+                } else {
+                    replaced.push(out[index]);
+                    index += 1;
+                }
+            }
+            out = replaced;
+            changed = true;
+        }
+        changed.then_some(out)
+    }
+
+    /// Whether `text` carries a censored marker, i.e. it holds a value this
+    /// tool hid and must never send back on the wire (§7.12).
+    #[must_use]
+    pub fn is_censored(text: &str) -> bool {
+        text.contains(">-CENSORED")
+    }
+
+    /// The exact `<NAME>-CENSORED` text this redactor writes for `name`.
+    ///
+    /// A captured value that already equals it is a redacted value, not a
+    /// secret: registering it would rewrite every marker in later output.
+    #[must_use]
+    pub fn marker_for(name: &str) -> String {
+        replacement_tag(name)
+    }
+
     /// Scrub every string value in a JSON document, in place.
     ///
     /// Objects are walked value-by-value (keys are left alone — a capture path

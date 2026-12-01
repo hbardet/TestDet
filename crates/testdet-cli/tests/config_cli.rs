@@ -238,3 +238,56 @@ fn f7_the_view_resolves_templates_and_never_hides_what_it_cannot() {
         std::env::remove_var("VIEW_TOKEN");
     }
 }
+
+#[test]
+fn environment_only_references_are_redacted_without_a_declaration_file() {
+    unsafe { std::env::set_var("MANIFEST_ONLY_TOKEN", "manifest-secret-value") };
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "testdet/testdet.yaml",
+        "version: 1\nname: my-api\ncollections: []\ndefaultEnvironment: local\nenvironments:\n  local:\n    baseUrl: https://local.example.com\n    secrets:\n      source: env\n    headers:\n      Authorization: Bearer {{env.MANIFEST_ONLY_TOKEN}}\n    vars:\n      token: \"{{env.MANIFEST_ONLY_TOKEN}}\"\n",
+    );
+
+    let (exit, output) = config::run(ConfigArgs {
+        config: Some(root.path().join("testdet/testdet.yaml")),
+        env: None,
+        user: None,
+        format: Format::Json,
+    });
+    unsafe { std::env::remove_var("MANIFEST_ONLY_TOKEN") };
+
+    assert_eq!(exit, Exit::Ok, "{output}");
+    assert!(!output.contains("manifest-secret-value"), "{output}");
+    assert!(
+        output.contains("<MANIFEST_ONLY_TOKEN>-CENSORED"),
+        "{output}"
+    );
+}
+
+#[test]
+fn text_output_redacts_a_secret_embedded_in_a_raw_template() {
+    unsafe { std::env::set_var("RAW_TEMPLATE_TOKEN", "literal-secret-value") };
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "testdet/testdet.yaml",
+        "version: 1\nname: my-api\ncollections: []\ndefaultEnvironment: local\nenvironments:\n  local:\n    baseUrl: https://local.example.com\n    secrets:\n      source: env\n    headers:\n      Authorization: Bearer literal-secret-value {{env.RAW_TEMPLATE_TOKEN}}\n",
+    );
+    write(
+        root.path(),
+        "testdet/secrets/local.yaml",
+        "RAW_TEMPLATE_TOKEN:\n  description: raw template token\n",
+    );
+
+    let (exit, output) = config::run(ConfigArgs {
+        config: Some(root.path().join("testdet/testdet.yaml")),
+        env: None,
+        user: None,
+        format: Format::Text,
+    });
+    unsafe { std::env::remove_var("RAW_TEMPLATE_TOKEN") };
+
+    assert_eq!(exit, Exit::Ok, "{output}");
+    assert!(!output.contains("literal-secret-value"), "{output}");
+}
