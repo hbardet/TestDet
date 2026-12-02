@@ -22,7 +22,7 @@ use testdet_core::execute;
 use testdet_core::operation::model::{GraphqlRequest, Operation, Request};
 use testdet_core::outcome::{Outcome, TransportKind};
 use testdet_core::redact::redactor_for;
-use testdet_core::secrets::required_vars_for;
+use testdet_core::secrets::required_vars_for_operations;
 use testdet_core::session::{SessionStore, execute_for_user};
 
 use crate::exit::Exit;
@@ -119,10 +119,12 @@ pub fn run(args: RunArgs) -> (Exit, String) {
     };
 
     // A declared-but-unset secret would otherwise be sent as an empty string.
-    // Refuse before the first request (exit 1), naming variable and file.
+    // Refuse before the first request (exit 1), naming variable and file. The
+    // check runs over the operations that will be sent, after `--preset`
+    // replaced their variables, so an unused preset's secret is not required.
     let unset = unset_secrets(
         &config,
-        &selected,
+        &selected_ops,
         args.env.as_deref(),
         args.user.as_deref(),
     );
@@ -569,11 +571,25 @@ pub(crate) fn unknown_user(user: &str, config: &Config) -> Diagnostics {
 /// (`E_UNKNOWN_ENV`), so only the declared-but-unset case is handled here.
 fn unset_secrets(
     config: &Config,
-    selected: &[String],
+    operations: &[Operation],
     env: Option<&str>,
     user: Option<&str>,
 ) -> Diagnostics {
-    let requirements = required_vars_for(config, env);
+    // The run sends `variables` only: `--preset` already replaced them, and
+    // presets are never serialized into the request. Drop them before
+    // collecting requirements so an unselected preset's secret is not
+    // required.
+    let sent: Vec<Operation> = operations
+        .iter()
+        .map(|operation| {
+            let mut operation = operation.clone();
+            if let Request::Graphql(request) = &mut operation.request {
+                request.presets.clear();
+            }
+            operation
+        })
+        .collect();
+    let requirements = required_vars_for_operations(config, env, &sent);
     let declaration: PathBuf = config
         .root_dir
         .join("secrets")
@@ -584,12 +600,12 @@ fn unset_secrets(
         if !requirement.declared || requirement.set {
             continue;
         }
-        let used = requirement.used_by.iter().any(|id| {
-            selected.iter().any(|selected| selected == id)
-                // A secret reachable only from `users.yaml` is required exactly
-                // when an authenticated run could send it (F4).
-                || (id == USERS_SURFACE && user.is_some())
-        });
+        // Every surface here belongs to an operation being sent or to the
+        // manifest; only `users.yaml` needs an authenticated run (F4).
+        let used = requirement
+            .used_by
+            .iter()
+            .any(|owner| owner != USERS_SURFACE || user.is_some());
         if !used {
             continue;
         }

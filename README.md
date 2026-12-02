@@ -41,8 +41,9 @@ twice is an error), resolved against the config directory. With a schema,
 declares: unknown names, missing non-null values and wrong types are errors
 (`E_GRAPHQL_VARIABLE_UNKNOWN`, `E_GRAPHQL_VARIABLE_MISSING`,
 `E_GRAPHQL_VARIABLE_TYPE`). A value containing `{{` is a template and is
-skipped; `extend` definitions are rejected. Without a schema the check is
-skipped.
+skipped, and a query containing `{{` is not parsed locally (the engine fills it
+in at send time), so its variables are unchecked; `extend` definitions are
+rejected. Without a schema the check is skipped.
 
 ```yaml
 request:
@@ -58,9 +59,8 @@ request:
 A preset is a **complete** variable set: `--preset bob` replaces `variables`
 for that run and never merges into it, so each preset repeats every name it
 needs. Unknown preset names fail before anything is sent (`E_UNKNOWN_PRESET`).
-A secret referenced from a preset counts as required by the whole operation, so
-a declared-but-unset `{{env.X}}` fails the run even when that preset is not the
-one selected.
+Only the secrets the run actually sends are required, so with `--preset bob` an
+unset secret that only another preset references does not fail the run.
 
 ## validate
 

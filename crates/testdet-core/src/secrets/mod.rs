@@ -12,11 +12,12 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde::ser::SerializeStruct;
 
-use crate::config::crosscheck::reference_surfaces;
+use crate::config::crosscheck::reference_surfaces_of;
 use crate::config::discover::Config;
 use crate::config::model::{SecretSource as SourceKind, SecretsDeclaration};
 use crate::config::resolve::{SecretsConfig, resolve};
 use crate::diagnostic::{Diagnostic, Diagnostics, Severity, codes};
+use crate::operation::model::Operation;
 use crate::template::{Token, references};
 
 pub mod dotenv;
@@ -150,7 +151,18 @@ pub fn required_vars(config: &Config) -> BTreeMap<String, VarRequirement> {
 /// source that fills `set`/`origin` (ruling 7).
 #[must_use]
 pub fn required_vars_for(config: &Config, env: Option<&str>) -> BTreeMap<String, VarRequirement> {
-    let mut requirements = collect_requirements(config);
+    required_vars_for_operations(config, env, config.operations.values())
+}
+
+/// [`required_vars_for`], but over `operations` instead of every operation in
+/// the config.
+#[must_use]
+pub fn required_vars_for_operations<'a>(
+    config: &Config,
+    env: Option<&str>,
+    operations: impl IntoIterator<Item = &'a Operation>,
+) -> BTreeMap<String, VarRequirement> {
+    let mut requirements = collect_requirements(config, operations);
     if let Ok(resolved) = resolve(config, env, &[]) {
         let source = build_source(&resolved.secrets, &config.root_dir);
         for (name, requirement) in &mut requirements {
@@ -282,10 +294,13 @@ fn default_lookup(declaration: &Option<SecretsDeclaration>, name: &str) -> Looku
 /// [`USERS_SURFACE`] for a reference made from the users file, so a secret
 /// used only there is still required, warned about and cross-checked.
 /// `set` and `origin` are left `false`/`None` for the caller to fill.
-fn collect_requirements(config: &Config) -> BTreeMap<String, VarRequirement> {
+fn collect_requirements<'a>(
+    config: &Config,
+    operations: impl IntoIterator<Item = &'a Operation>,
+) -> BTreeMap<String, VarRequirement> {
     let mut requirements: BTreeMap<String, VarRequirement> = BTreeMap::new();
 
-    for surface in reference_surfaces(config) {
+    for surface in reference_surfaces_of(config, operations) {
         for reference in references(&surface.value) {
             if let Token::Env(name) = &reference.token {
                 let requirement =

@@ -293,6 +293,23 @@ fn no_schema_configured_skips_variable_checks() {
 }
 
 #[test]
+fn a_templated_query_is_not_parsed() {
+    // The engine fills `{{...}}` in the query at send time, so a structural
+    // template is not valid GraphQL here and must not be a config error.
+    let (_root, config, diagnostics) = load(
+        "graphqlSchema: ./schema.graphql\n",
+        &operation(
+            "query User($id: ID!) { user(id: {{var.user_id}}) { id } }",
+            "    id: \"1\"\n",
+            "",
+        ),
+    );
+
+    assert!(config.is_some(), "{:?}", code_list(&diagnostics));
+    assert_eq!(code_list(&diagnostics), Vec::<&str>::new());
+}
+
+#[test]
 fn query_parse_error_is_reported() {
     let bad = "query User {\n";
     let (_root, _config, diagnostics) =

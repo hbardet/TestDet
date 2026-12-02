@@ -99,6 +99,9 @@ pub(crate) struct VariableEditor {
     /// Set means validation is skipped and running is blocked: without the
     /// definitions every row would look unknown.
     pub(crate) query_error: Option<String>,
+    /// The query carries `{{...}}` templates, so it is not valid GraphQL until
+    /// the engine resolves it at send time; the schema checks are skipped.
+    pub(crate) templated: bool,
     /// Whether the rows were edited away from their source.
     pub(crate) scratch: bool,
 }
@@ -113,7 +116,12 @@ pub(crate) struct PresetPicker {
 impl VariableEditor {
     /// An editor over the operation's default `variables`.
     pub(crate) fn open(operation: &str, request: &GraphqlRequest, schema_present: bool) -> Self {
-        let (defined, query_error) =
+        // A templated query cannot be parsed here (see `templated`), and
+        // treating it as a parse error would block a run that works.
+        let templated = request.query.contains("{{");
+        let (defined, query_error) = if templated {
+            (Vec::new(), None)
+        } else {
             match variable_definitions(&request.query, request.operation_name.as_deref()) {
                 Ok(defined) => (defined, None),
                 Err(error) => {
@@ -126,7 +134,8 @@ impl VariableEditor {
                     };
                     (Vec::new(), Some(format!("`{operation}`: {reason}")))
                 }
-            };
+            }
+        };
         Self {
             operation: operation.to_string(),
             source: PresetChoice::Default,
@@ -138,6 +147,7 @@ impl VariableEditor {
             schema_present,
             picker: None,
             query_error,
+            templated,
             scratch: false,
         }
     }
@@ -172,6 +182,11 @@ impl VariableEditor {
     /// Re-run the schema checks over the current rows.
     pub(crate) fn revalidate(&mut self, schema: Option<&GraphqlSchema>) {
         self.problems.clear();
+        // Without definitions every row would look unknown; the footer already
+        // explains why the checks are skipped.
+        if self.templated || self.query_error.is_some() {
+            return;
+        }
         if let Some(schema) = schema {
             self.problems = validate_variables(schema, &self.defined, &self.scratch_variables());
         }
@@ -321,24 +336,22 @@ pub(crate) fn draw(app: &crate::App, frame: &mut Frame<'_>, area: Rect) {
 /// How many terminal rows the editor asks for.
 pub(crate) fn height(editor: &VariableEditor) -> u16 {
     let rows = u16::try_from(editor.rows.len().max(1)).unwrap_or(u16::MAX);
-    let problems = u16::try_from(editor.problems.len().min(2)).unwrap_or(2);
-    // Two borders, the hints line, and one line per problem (or the notice).
-    let footer = if editor.problems.is_empty() && !editor.schema_present {
-        2
-    } else {
-        problems + 1
-    };
     // rows + footer + the blank line between them + two borders
-    rows.saturating_add(footer).saturating_add(3).clamp(4, 12)
+    rows.saturating_add(footer_height(editor))
+        .saturating_add(3)
+        .clamp(4, 12)
+}
+
+/// How many lines the footer really draws: prompts, problems and the hints.
+fn footer_height(editor: &VariableEditor) -> u16 {
+    u16::try_from(footer_lines(editor).len()).unwrap_or(u16::MAX)
 }
 
 /// How many rows fit above the footer.
 fn visible_rows(editor: &VariableEditor) -> u16 {
-    height(editor).saturating_sub(2).saturating_sub(
-        u16::try_from(footer_lines(editor).len())
-            .unwrap_or(u16::MAX)
-            .saturating_add(1),
-    )
+    height(editor)
+        .saturating_sub(2)
+        .saturating_sub(footer_height(editor).saturating_add(1))
 }
 
 /// One row: marker, name, and its value as compact JSON.
@@ -407,7 +420,13 @@ fn footer_lines(editor: &VariableEditor) -> Vec<Line<'static>> {
             Style::default().fg(Color::Red),
         )));
     }
-    if editor.problems.is_empty() && !editor.schema_present {
+    if editor.templated {
+        lines.push(Line::from(Span::styled(
+            "templated query — variables unchecked",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    if editor.problems.is_empty() && !editor.schema_present && !editor.templated {
         lines.push(Line::from(Span::styled(
             "no schema configured — types unchecked",
             Style::default().fg(Color::DarkGray),

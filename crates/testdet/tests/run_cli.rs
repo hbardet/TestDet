@@ -63,6 +63,8 @@ async fn run_cli(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
         command.env_remove("TESTDET_RUN_MISSING");
         command.env_remove("LEAKY_TOKEN");
         command.env_remove("USERS_ONLY_PASSWORD");
+        command.env_remove("TESTDET_PRESET_ALICE");
+        command.env_remove("TESTDET_PRESET_BOB");
         for (key, value) in &envs {
             command.env(key, value);
         }
@@ -1289,5 +1291,53 @@ async fn a_preset_works_without_a_declared_schema() {
         graphql_variables(&server).await,
         serde_json::json!({ "id": "2" }),
         "without a `graphqlSchema` a preset is still sent as written"
+    );
+}
+
+#[tokio::test]
+async fn a_preset_only_requires_the_secrets_it_references() {
+    let server = MockServer::start().await;
+    respond_graphql(&server).await;
+
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "testdet/testdet.yaml",
+        &format!(
+            "version: 1\nname: run-api\ncollections: [ops]\ndefaultEnvironment: local\n\
+             environments:\n  local:\n    baseUrl: {}\n    secrets:\n      source: env\n",
+            server.uri()
+        ),
+    );
+    write(
+        root.path(),
+        "testdet/secrets/local.yaml",
+        "TESTDET_PRESET_ALICE:\n  description: alice\n\
+         TESTDET_PRESET_BOB:\n  description: bob\n",
+    );
+    write(
+        root.path(),
+        "testdet/ops/user.yaml",
+        &graphql_op(
+            "user",
+            "query Q($id: ID!, $password: String!) { q }",
+            "    id: \"0\"\n    password: \"default\"\n",
+            "    alice:\n      id: \"1\"\n      password: \"{{env.TESTDET_PRESET_ALICE}}\"\n\
+             \x20   bob:\n      id: \"2\"\n      password: \"{{env.TESTDET_PRESET_BOB}}\"\n",
+        ),
+    );
+
+    let output = run_cli(
+        root.path(),
+        &["run", "user", "--preset", "alice"],
+        &[("TESTDET_PRESET_ALICE", "alice-secret")],
+    )
+    .await;
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        graphql_variables(&server).await,
+        serde_json::json!({ "id": "1", "password": "alice-secret" }),
+        "the unselected preset's secret is not required"
     );
 }

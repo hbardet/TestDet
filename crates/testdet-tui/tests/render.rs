@@ -772,3 +772,73 @@ fn closed_editor_leaves_the_request_pane_unchanged() {
         "the request is unchanged:\n{text}"
     );
 }
+
+#[test]
+fn editor_keeps_the_rows_visible_with_three_problems() {
+    let (_sandbox, mut app) = schema_fixture();
+    open_editor_on(&mut app, 2);
+
+    // One bad nested field plus two variables the operation does not declare.
+    press(&mut app, KeyCode::Char('a'));
+    type_text(&mut app, "filter");
+    press(&mut app, KeyCode::Enter);
+    type_text(&mut app, r#"{"tag": 5}"#);
+    press(&mut app, KeyCode::Enter);
+    for (name, value) in [("extra", "1"), ("third", "2")] {
+        press(&mut app, KeyCode::Char('a'));
+        type_text(&mut app, name);
+        press(&mut app, KeyCode::Enter);
+        type_text(&mut app, value);
+        press(&mut app, KeyCode::Enter);
+    }
+
+    let text = render(&app);
+    assert!(
+        text.contains("(+1 more)"),
+        "the footer lists three problems:\n{text}"
+    );
+    assert!(
+        text.contains(r#"filter = {"tag":5}"#),
+        "the first row is still drawn:\n{text}"
+    );
+    assert!(
+        text.contains("extra = 1"),
+        "a later row is still drawn:\n{text}"
+    );
+}
+
+#[test]
+fn editor_skips_the_checks_for_a_templated_query() {
+    let sandbox = Sandbox::with_schema("render-templated");
+    sandbox.write(
+        "testdet/users/filter-user.yaml",
+        "id: filterUser\n\
+         description: Filter users\n\
+         tags: [read]\n\
+         request:\n\
+         \x20 kind: graphql\n\
+         \x20 query: |\n\
+         \x20   query FilterUser($filter: Filter) {\n\
+         \x20     users(filter: {{var.filter}}) { id }\n\
+         \x20   }\n\
+         \x20 variables:\n\
+         \x20   filter:\n\
+         \x20     tag: new\n",
+    );
+    let (_sandbox, mut app) = app_for(sandbox);
+    open_editor_on(&mut app, 2);
+
+    let text = render(&app);
+    assert!(
+        text.contains("templated query — variables unchecked"),
+        "the footer says why types are unchecked:\n{text}"
+    );
+    assert!(
+        !text.contains("does not parse"),
+        "a template is not a parse error:\n{text}"
+    );
+    assert!(
+        text.contains("filter = "),
+        "the rows are still drawn:\n{text}"
+    );
+}

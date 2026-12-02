@@ -90,9 +90,18 @@ pub(crate) struct ReferenceSurface {
 /// redaction seed all iterate it, so a secret used only from `users.yaml` can
 /// never be invisible to one of them (§7.11, §7.12).
 pub(crate) fn reference_surfaces(config: &Config) -> Vec<ReferenceSurface> {
+    reference_surfaces_of(config, config.operations.values())
+}
+
+/// [`reference_surfaces`] over the given operations instead of every one.
+pub(crate) fn reference_surfaces_of<'a>(
+    config: &Config,
+    operations: impl IntoIterator<Item = &'a Operation>,
+) -> Vec<ReferenceSurface> {
     let mut surfaces = Vec::new();
 
-    for (id, operation) in &config.operations {
+    for operation in operations {
+        let id = &operation.id;
         surfaces.push(ReferenceSurface {
             owner: id.clone(),
             file: config.operation_files.get(id).cloned(),
@@ -311,6 +320,12 @@ fn check_graphql_variables(config: &Config, out: &mut Diagnostics) {
             continue;
         };
         let file = config.operation_files.get(id).cloned();
+        // A query carrying `{{...}}` templates is not valid GraphQL until the
+        // engine resolves it at send time (§7.5), so its definitions cannot be
+        // read here. Same rule as a templated value: skip, never reject.
+        if request.query.contains("{{") {
+            continue;
+        }
         let defs = match variable_definitions(&request.query, request.operation_name.as_deref()) {
             Ok(defs) => defs,
             Err(QueryError::Ambiguous) => {
