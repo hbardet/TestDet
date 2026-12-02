@@ -7,6 +7,7 @@ use testdet_core::config::load_with_diagnostics;
 use testdet_core::diagnostic::{render_json, render_text};
 use testdet_core::secrets::secret_warnings;
 
+use crate::commands::working_directory;
 use crate::exit::Exit;
 use crate::format::Format;
 
@@ -35,14 +36,9 @@ pub fn run(args: ValidateArgs) -> (Exit, String) {
         return (Exit::Usage, crate::commands::ndjson_usage_error());
     }
 
-    let cwd = match std::env::current_dir() {
+    let cwd = match working_directory() {
         Ok(cwd) => cwd,
-        Err(error) => {
-            return (
-                Exit::Internal,
-                format!("internal error: could not read the current directory: {error}\n"),
-            );
-        }
+        Err(failure) => return failure,
     };
 
     let (config, mut diagnostics) = load_with_diagnostics(&LoadOptions {

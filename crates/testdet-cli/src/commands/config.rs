@@ -20,6 +20,7 @@ use testdet_core::redact::{Redactor, redactor_for};
 use testdet_core::secrets::{Origin, build_source};
 use testdet_core::template::Resolver;
 
+use crate::commands::working_directory;
 use crate::exit::Exit;
 use crate::format::Format;
 
@@ -49,14 +50,9 @@ pub fn run(args: ConfigArgs) -> (Exit, String) {
         return (Exit::Usage, crate::commands::ndjson_usage_error());
     }
 
-    let cwd = match std::env::current_dir() {
+    let cwd = match working_directory() {
         Ok(cwd) => cwd,
-        Err(error) => {
-            return (
-                Exit::Internal,
-                format!("internal error: could not read the current directory: {error}\n"),
-            );
-        }
+        Err(failure) => return failure,
     };
 
     let config = match load_config(&LoadOptions {

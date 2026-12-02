@@ -14,6 +14,7 @@ use testdet_core::diagnostic::render_text;
 use testdet_core::redact::redactor_for;
 
 use crate::commands::run::unknown_user;
+use crate::commands::working_directory;
 use crate::exit::Exit;
 use crate::tui_driver::ExecutorDriver;
 
@@ -33,14 +34,9 @@ pub struct TuiArgs {
 /// Returns the exit code and whatever should be written outside the terminal:
 /// diagnostics for a config/usage error, an empty string on a normal quit.
 pub fn run(args: TuiArgs) -> (Exit, String) {
-    let cwd = match std::env::current_dir() {
+    let cwd = match working_directory() {
         Ok(cwd) => cwd,
-        Err(error) => {
-            return (
-                Exit::Internal,
-                format!("internal error: could not read the current directory: {error}\n"),
-            );
-        }
+        Err(failure) => return failure,
     };
 
     let loader = LoadOptions {

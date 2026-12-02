@@ -7,6 +7,7 @@ use testdet_core::config::load_config;
 use testdet_core::diagnostic::render_text;
 use testdet_core::operation::model::{Operation, Request};
 
+use crate::commands::working_directory;
 use crate::exit::Exit;
 use crate::format::Format;
 
@@ -32,14 +33,9 @@ pub fn run(args: ShowArgs) -> (Exit, String) {
         return (Exit::Usage, crate::commands::ndjson_usage_error());
     }
 
-    let cwd = match std::env::current_dir() {
+    let cwd = match working_directory() {
         Ok(cwd) => cwd,
-        Err(error) => {
-            return (
-                Exit::Internal,
-                format!("internal error: could not read the current directory: {error}\n"),
-            );
-        }
+        Err(failure) => return failure,
     };
 
     // A config that fails to load is reported as text on stderr (never JSON),

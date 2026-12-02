@@ -30,6 +30,7 @@ use testdet_core::redact::redactor_for;
 use testdet_core::session::{SessionStore, execute_for_user};
 
 use crate::commands::run::unknown_user;
+use crate::commands::working_directory;
 use crate::exit::Exit;
 
 /// The modern introspection query: the full standard shape, including the
@@ -226,14 +227,9 @@ pub struct SchemaArgs {
 /// Returns the exit code and the complete output, as every other command does;
 /// `--out` writes the file here and leaves the output empty.
 pub fn run(args: SchemaArgs) -> (Exit, String) {
-    let cwd = match std::env::current_dir() {
+    let cwd = match working_directory() {
         Ok(cwd) => cwd,
-        Err(error) => {
-            return (
-                Exit::Internal,
-                format!("internal error: could not read the current directory: {error}\n"),
-            );
-        }
+        Err(failure) => return failure,
     };
     run_in(args, &cwd)
 }
