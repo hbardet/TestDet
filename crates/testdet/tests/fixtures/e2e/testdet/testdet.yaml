@@ -6,6 +6,7 @@ name: testdet e2e fixture
 baseUrl: http://testdet.invalid/
 collections:
   - collections
+graphqlSchema: ./schema.graphql
 defaultEnvironment: local
 environments:
   local:

@@ -276,3 +276,79 @@ fn the_committed_fixture_tree_validates_clean() {
         "the fixture must validate clean: {parsed:?}"
     );
 }
+
+/// The `variables` object of the body the mock server received at `index`.
+fn received_variables(requests: &[wiremock::Request], index: usize) -> Value {
+    let body = requests[index].body_json::<Value>().expect("body is JSON");
+    body["variables"].clone()
+}
+
+/// A preset is a complete set: the run sends exactly its values, and the
+/// templated password still resolves.
+#[tokio::test]
+async fn preset_run_sends_the_preset_email() {
+    let server = MockServer::start().await;
+    mount_fixture(&server).await;
+    let root = stage(&server);
+
+    let output = run_cli(
+        root.path(),
+        &[
+            "run",
+            "login",
+            "--preset",
+            "bob",
+            "--format",
+            "json",
+            "--no-body",
+        ],
+    )
+    .await;
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "run stderr: {}",
+        stderr(&output)
+    );
+
+    let requests = server.received_requests().await.expect("recorded");
+    assert_eq!(requests.len(), 1, "one request");
+    assert_eq!(requests[0].url.path(), "/auth/login");
+    let variables = received_variables(&requests, 0);
+    assert_eq!(variables["email"], "bob@example.test", "{variables}");
+    assert_eq!(variables["password"], PASSWORD_MARKER, "{variables}");
+    assert!(variables.get("extra").is_none(), "{variables}");
+    assert!(
+        !stdout(&output).contains(PASSWORD_MARKER),
+        "the resolved secret leaked: {}",
+        stdout(&output)
+    );
+}
+
+/// An unknown preset is a config error: nothing runs, not even the operation
+/// that has it.
+#[tokio::test]
+async fn preset_for_an_operation_without_it_fails_before_the_request() {
+    let server = MockServer::start().await;
+    let root = stage(&server);
+
+    let output = run_cli(root.path(), &["run", "--all", "--preset", "bob"]).await;
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout: {} stderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let errors = stderr(&output);
+    assert!(errors.contains("E_UNKNOWN_PRESET"), "{errors}");
+    assert!(errors.contains("`projects`"), "{errors}");
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("recorded")
+            .is_empty(),
+        "no request may be sent when a preset is missing"
+    );
+}

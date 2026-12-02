@@ -21,6 +21,15 @@ request:
   variables:
     email: "{{var.email}}"
     password: "{{env.E2E_PASSWORD}}"
+  # A preset is a complete variable set: choosing one replaces `variables`
+  # rather than merging into it, so each preset repeats every name.
+  presets:
+    alice:
+      email: alice@example.test
+      password: "{{env.E2E_PASSWORD}}"
+    bob:
+      email: bob@example.test
+      password: "{{env.E2E_PASSWORD}}"
 # `projects` captures the id of the project it actually listed; `projects_detail`
 # spends it. The login response also reports the user's default project, which
 # `tests/e2e.rs` uses to prove the detail path took `projects`' capture.
