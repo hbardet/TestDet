@@ -271,3 +271,41 @@ fn snapshot_invalid_config_three_diagnostics_as_text() {
         insta::assert_snapshot!(output);
     });
 }
+
+/// A manifest declaring `graphqlSchema`, the schema it points at, and one
+/// GraphQL operation whose `bad` preset types `filter.limit` as a string.
+fn build_graphql_config() -> (tempfile::TempDir, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "testdet/testdet.yaml",
+        "version: 1\nname: my-api\ncollections: [users]\ngraphqlSchema: ./schema.graphql\n",
+    );
+    write(
+        root.path(),
+        "testdet/schema.graphql",
+        "input Filter { tag: String! limit: Int }\n",
+    );
+    write(
+        root.path(),
+        "testdet/users/user.yaml",
+        "id: user\nrequest:\n  kind: graphql\n  query: |\n    query User($filter: Filter) {\n      user(filter: $filter) { id }\n    }\n  variables:\n    filter:\n      tag: \"new\"\n  presets:\n    bad:\n      filter:\n        tag: \"old\"\n        limit: \"5\"\n",
+    );
+    let config = root.path().join("testdet/testdet.yaml");
+    (root, config)
+}
+
+#[test]
+fn validate_reports_a_bad_preset() {
+    let (_root, config) = build_graphql_config();
+    let (exit, output) = validate(Some(config), Format::Text);
+    assert_eq!(exit, Exit::ConfigInvalid);
+    assert!(
+        output.contains("E_GRAPHQL_VARIABLE_TYPE"),
+        "a preset value of the wrong type is reported: {output}"
+    );
+    assert!(
+        output.contains("request.presets.bad.filter.limit"),
+        "the diagnostic points at the offending preset field: {output}"
+    );
+}

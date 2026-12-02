@@ -107,3 +107,52 @@ fn ndjson_is_a_usage_error_for_show() {
     assert_eq!(exit, Exit::Usage);
     assert!(output.contains("`--format ndjson` only applies to `run`"));
 }
+
+fn graphql_operation() -> &'static str {
+    "id: user\nrequest:\n  kind: graphql\n  query: |\n    query User($id: ID!) {\n      user(id: $id) { id }\n    }\n  variables:\n    id: \"1\"\n  presets:\n    alice:\n      id: \"1\"\n    bob:\n      id: \"2\"\n"
+}
+
+fn graphql_operation_without_presets() -> &'static str {
+    "id: user\nrequest:\n  kind: graphql\n  query: |\n    query User($id: ID!) {\n      user(id: $id) { id }\n    }\n  variables:\n    id: \"1\"\n"
+}
+
+#[test]
+fn show_text_lists_preset_names() {
+    let (_root, config) = build_config(graphql_operation(), "user.yaml");
+    let (exit, output) = show(Some(config), "user", Format::Text);
+    assert_eq!(exit, Exit::Ok);
+    assert!(
+        output.contains("  presets: alice, bob\n"),
+        "text lists presets in name order: {output}"
+    );
+}
+
+#[test]
+fn show_text_has_no_preset_line_without_presets() {
+    let (_root, config) = build_config(graphql_operation_without_presets(), "user.yaml");
+    let (exit, output) = show(Some(config), "user", Format::Text);
+    assert_eq!(exit, Exit::Ok);
+    assert!(
+        !output.contains("presets:"),
+        "an operation without presets renders no preset line: {output}"
+    );
+}
+
+#[test]
+fn show_json_includes_presets_and_omits_them_when_empty() {
+    let (_root, config) = build_config(graphql_operation(), "user.yaml");
+    let (exit, output) = show(Some(config), "user", Format::Json);
+    assert_eq!(exit, Exit::Ok);
+    let parsed: serde_json::Value = serde_json::from_str(&output).expect("pretty JSON");
+    assert_eq!(parsed["request"]["presets"]["alice"]["id"], "1");
+    assert_eq!(parsed["request"]["presets"]["bob"]["id"], "2");
+
+    let (_root, config) = build_config(graphql_operation_without_presets(), "user.yaml");
+    let (exit, output) = show(Some(config), "user", Format::Json);
+    assert_eq!(exit, Exit::Ok);
+    let parsed: serde_json::Value = serde_json::from_str(&output).expect("pretty JSON");
+    assert!(
+        parsed["request"].get("presets").is_none(),
+        "an empty preset map is omitted: {parsed}"
+    );
+}
