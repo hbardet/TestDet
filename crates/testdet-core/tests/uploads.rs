@@ -91,6 +91,7 @@ fn graphql_upload(encoding: FileEncoding) -> Operation {
             query: "mutation ($file: Upload!) { upload(file: $file) { id } }".to_string(),
             operation_name: None,
             variables: BTreeMap::from([("file".to_string(), json!("{{file.avatar}}"))]),
+            presets: Default::default(),
             headers: HeaderMap::default(),
         }),
         vars: BTreeMap::new(),

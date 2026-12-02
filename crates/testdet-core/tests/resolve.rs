@@ -84,6 +84,7 @@ fn graphql_op(headers: HeaderMap, vars: BTreeMap<String, Value>) -> Operation {
             query: "query { user { id } }".into(),
             operation_name: None,
             variables: BTreeMap::new(),
+            presets: Default::default(),
             headers,
         }),
         vars,
