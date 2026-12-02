@@ -12,6 +12,11 @@
 
 use std::collections::BTreeMap;
 
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
 use testdet_core::graphql::{
     GraphqlSchema, VariableDef, VariableProblem, validate_variables, variable_definitions,
 };
@@ -30,8 +35,6 @@ pub(crate) enum PresetChoice {
 }
 
 impl PresetChoice {
-    // The renderer reads both, in the next commit of this branch.
-    #[allow(dead_code)]
     /// The block title for this source, before any edit.
     pub(crate) fn title(&self) -> String {
         match self {
@@ -42,7 +45,6 @@ impl PresetChoice {
     }
 
     /// The label the preset picker shows for this choice.
-    #[allow(dead_code)]
     pub(crate) fn label(&self) -> String {
         match self {
             Self::Default => "variables — default set".to_string(),
@@ -88,7 +90,6 @@ pub(crate) struct VariableEditor {
     /// The variables the query declares; empty when the query failed to parse.
     pub(crate) defined: Vec<VariableDef>,
     /// Whether the manifest declares a schema, so types are checked at all.
-    #[allow(dead_code)]
     pub(crate) schema_present: bool,
     /// The open preset picker, if any.
     pub(crate) picker: Option<PresetPicker>,
@@ -137,7 +138,6 @@ impl VariableEditor {
     }
 
     /// The title the block draws: the source, or `scratch` once edited.
-    #[allow(dead_code)]
     pub(crate) fn title(&self) -> String {
         if self.scratch {
             "Variables — scratch".to_string()
@@ -183,7 +183,6 @@ impl VariableEditor {
     }
 
     /// The problem on the row named `name`, for the renderer to mark it.
-    #[allow(dead_code)]
     pub(crate) fn problem_for(&self, name: &str) -> Option<&VariableProblem> {
         self.problems
             .iter()
@@ -277,4 +276,168 @@ pub(crate) fn rows_of(values: &BTreeMap<String, Value>) -> Vec<VariableRow> {
             value: value.clone(),
         })
         .collect()
+}
+
+/// Draw the editor under the query, in `area`.
+///
+/// The block title names the set the rows came from, or `scratch` once they
+/// were edited. Every value is scrubbed except the one being typed: the value
+/// is about to be edited, so hiding it would make the editor unusable.
+pub(crate) fn draw(app: &crate::App, frame: &mut Frame<'_>, area: Rect) {
+    let Some(editor) = app.editor() else {
+        return;
+    };
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if editor.rows.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "(no variables)",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    for index in 0..editor.rows.len() {
+        lines.push(row_line(app, editor, index));
+    }
+    lines.push(Line::from(""));
+    lines.extend(footer_lines(editor));
+    let block = Block::bordered().title(editor.title());
+    let paragraph = Paragraph::new(Text::from(lines)).block(block);
+    frame.render_widget(paragraph, area);
+}
+
+/// How many terminal rows the editor asks for.
+pub(crate) fn height(editor: &VariableEditor) -> u16 {
+    let rows = u16::try_from(editor.rows.len().max(1)).unwrap_or(u16::MAX);
+    let problems = u16::try_from(editor.problems.len().min(2)).unwrap_or(2);
+    // Two borders, the hints line, and one line per problem (or the notice).
+    let footer = if editor.problems.is_empty() && !editor.schema_present {
+        2
+    } else {
+        problems + 1
+    };
+    // rows + footer + the blank line between them + two borders
+    rows.saturating_add(footer).saturating_add(3).clamp(4, 12)
+}
+
+/// One row: marker, name, and its value as compact JSON.
+fn row_line(app: &crate::App, editor: &VariableEditor, index: usize) -> Line<'static> {
+    let row = &editor.rows[index];
+    let selected = index == editor.selected;
+    // The one buffer being typed is shown raw; everything else is censored.
+    let editing = selected && matches!(editor.mode, EditorMode::EditValue { .. });
+    let value = if editing {
+        match &editor.mode {
+            EditorMode::EditValue { buffer } => format!("{buffer}_"),
+            _ => String::new(),
+        }
+    } else {
+        let json = testdet_core::serde_json::to_string(&row.value).unwrap_or_default();
+        app.scrub(&json)
+    };
+    let problem = editor.problem_for(&row.name);
+    let mut spans = vec![
+        Span::styled(
+            if selected { "▶ " } else { "  " }.to_string(),
+            Style::default().fg(Color::Cyan),
+        ),
+        Span::raw(format!("{} = ", row.name)),
+        Span::raw(value),
+    ];
+    if problem.is_some() {
+        spans.push(Span::styled(
+            " [!]",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ));
+    }
+    let mut line = Line::from(spans);
+    if problem.is_some() {
+        line = line.style(Style::default().fg(Color::Red));
+    } else if selected {
+        line = line.style(Style::default().add_modifier(Modifier::BOLD));
+    }
+    line
+}
+
+/// The block's last lines: what is wrong, why types are unchecked, and the keys.
+fn footer_lines(editor: &VariableEditor) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if let EditorMode::AddName { buffer } = &editor.mode {
+        lines.push(Line::from(format!("new variable name: {buffer}_")));
+    }
+    if let EditorMode::AddValue { name, buffer } = &editor.mode {
+        lines.push(Line::from(format!("value for {name}: {buffer}_")));
+    }
+    if let Some(error) = &editor.query_error {
+        lines.push(Line::from(Span::styled(
+            error.clone(),
+            Style::default().fg(Color::Red),
+        )));
+    }
+    for problem in editor.problems.iter().take(2) {
+        lines.push(Line::from(Span::styled(
+            problem.message.clone(),
+            Style::default().fg(Color::Red),
+        )));
+    }
+    if editor.problems.len() > 2 {
+        lines.push(Line::from(Span::styled(
+            format!("(+{} more)", editor.problems.len() - 2),
+            Style::default().fg(Color::Red),
+        )));
+    }
+    if editor.problems.is_empty() && !editor.schema_present {
+        lines.push(Line::from(Span::styled(
+            "no schema configured — types unchecked",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        "Enter edit · a add · d delete · p presets · Ctrl-R run · Esc close",
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines
+}
+
+/// Draw the preset picker centred over `area`, like the user picker.
+pub(crate) fn draw_picker(app: &crate::App, frame: &mut Frame<'_>, area: Rect) {
+    let Some(picker) = app.editor().and_then(|editor| editor.picker.as_ref()) else {
+        return;
+    };
+    let height = u16::try_from(picker.options.len())
+        .unwrap_or(u16::MAX)
+        .saturating_add(2);
+    let width = 40.min(area.width);
+    let popup = crate::picker::centered(area, width, height);
+    frame.render_widget(Clear, popup);
+
+    let current = app
+        .editor()
+        .map(|editor| editor.source.clone())
+        .unwrap_or(PresetChoice::Default);
+    let items: Vec<ListItem> = picker
+        .options
+        .iter()
+        .map(|option| {
+            let mut label = option.label();
+            if *option == current {
+                label.push_str(" (active)");
+            }
+            ListItem::new(Line::from(Span::raw(label)))
+        })
+        .collect();
+    let mut state = ListState::default();
+    state.select(Some(picker.cursor));
+    let list = List::new(items)
+        .block(
+            Block::bordered()
+                .title("presets · Enter choose · Esc cancel")
+                .border_style(Style::default().fg(Color::Cyan)),
+        )
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("> ");
+    frame.render_stateful_widget(list, popup, &mut state);
 }

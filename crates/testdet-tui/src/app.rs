@@ -162,9 +162,22 @@ impl App {
 
         let [request, response] =
             Layout::vertical([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(right);
-        request_pane::draw(self, frame, request);
+        if let Some(editor) = self.editor() {
+            // The editor takes the bottom of the request pane; the query keeps
+            // the rest, so it stays readable while variables are edited.
+            let [query, variables_area] = Layout::vertical([
+                Constraint::Min(3),
+                Constraint::Length(crate::variables::height(editor)),
+            ])
+            .areas(request);
+            request_pane::draw(self, frame, query);
+            crate::variables::draw(self, frame, variables_area);
+        } else {
+            request_pane::draw(self, frame, request);
+        }
         response_pane::draw(self, frame, response);
         picker::draw(self, frame, frame.area());
+        crate::variables::draw_picker(self, frame, frame.area());
     }
 
     /// Feed one engine event into the app.
