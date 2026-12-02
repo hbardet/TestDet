@@ -533,6 +533,7 @@ impl Driver for SwitchDriver {
         _operation: &str,
         _user: Option<&str>,
         _vars: &std::collections::BTreeMap<String, testdet_core::serde_json::Value>,
+        _variables: Option<&std::collections::BTreeMap<String, testdet_core::serde_json::Value>>,
     ) {
     }
 

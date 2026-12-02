@@ -17,6 +17,7 @@ mod response_pane;
 mod test_support;
 mod tree;
 mod var_store;
+mod variables;
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -56,7 +57,17 @@ pub trait Driver {
     /// user and `--var` values (§7.19) — so a driver must resolve the request's
     /// templates against them; [`App::vars`] supplies them, and an empty map
     /// means nothing was stored.
-    fn start(&mut self, operation: &str, user: Option<&str>, vars: &BTreeMap<String, Value>);
+    ///
+    /// `variables`, when `Some`, replaces the operation's own GraphQL
+    /// `request.variables` for this run only: the editor's scratch set. `None`
+    /// keeps the operation's set, which is what a normal `Enter` does.
+    fn start(
+        &mut self,
+        operation: &str,
+        user: Option<&str>,
+        vars: &BTreeMap<String, Value>,
+        variables: Option<&BTreeMap<String, Value>>,
+    );
     /// Cancel the in-flight run, if any.
     fn cancel(&mut self);
     /// Re-resolve `environment` and make the driver's own state match it.
@@ -183,7 +194,11 @@ pub fn dispatch(app: &mut App, action: Action, driver: &mut dyn Driver) -> Resul
         Action::Quit => return Ok(false),
         Action::Run(operation) => {
             let vars = app.vars().as_overrides();
-            driver.start(&operation, app.user(), &vars);
+            driver.start(&operation, app.user(), &vars, None);
+        }
+        Action::RunWithVariables(operation, variables) => {
+            let vars = app.vars().as_overrides();
+            driver.start(&operation, app.user(), &vars, Some(&variables));
         }
         Action::Cancel => driver.cancel(),
         // The host owns config resolution, so it owns the switch: it re-loads
@@ -201,19 +216,34 @@ pub fn dispatch(app: &mut App, action: Action, driver: &mut dyn Driver) -> Resul
 mod tests {
     use super::*;
 
+    /// What `start` was called with: operation, user, stored vars, scratch set.
+    type Started = (
+        String,
+        Option<String>,
+        BTreeMap<String, Value>,
+        Option<BTreeMap<String, Value>>,
+    );
+
     #[derive(Default)]
     struct FakeDriver {
-        started: Vec<(String, Option<String>, BTreeMap<String, Value>)>,
+        started: Vec<Started>,
         cancelled: usize,
         pending: Vec<Event>,
     }
 
     impl Driver for FakeDriver {
-        fn start(&mut self, operation: &str, user: Option<&str>, vars: &BTreeMap<String, Value>) {
+        fn start(
+            &mut self,
+            operation: &str,
+            user: Option<&str>,
+            vars: &BTreeMap<String, Value>,
+            variables: Option<&BTreeMap<String, Value>>,
+        ) {
             self.started.push((
                 operation.to_string(),
                 user.map(str::to_string),
                 vars.clone(),
+                variables.cloned(),
             ));
         }
 
@@ -249,7 +279,7 @@ mod tests {
 
         assert_eq!(
             driver.started,
-            vec![("listProducts".to_string(), None, BTreeMap::new())]
+            vec![("listProducts".to_string(), None, BTreeMap::new(), None)]
         );
         assert_eq!(driver.cancelled, 1);
     }

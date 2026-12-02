@@ -24,6 +24,7 @@ use std::thread::{self, JoinHandle};
 use testdet_core::config::{LoadOptions, Resolved, load_config, resolve};
 use testdet_core::diagnostic::render_text;
 use testdet_core::diagnostic::{Diagnostic, Severity, codes};
+use testdet_core::operation::model::{Operation, Request};
 use testdet_core::redact::{Redactor, redactor_for};
 use testdet_core::serde_json::Value;
 use testdet_core::session::{SessionStore, execute_for_user};
@@ -43,6 +44,8 @@ enum Command {
         operation: String,
         user: Option<String>,
         vars: BTreeMap<String, Value>,
+        /// The editor's scratch set, replacing the request's own variables.
+        variables: Option<BTreeMap<String, Value>>,
     },
     /// Adopt a re-resolved environment and start a fresh session store.
     Switch {
@@ -99,12 +102,19 @@ impl ExecutorDriver {
 }
 
 impl Driver for ExecutorDriver {
-    fn start(&mut self, operation: &str, user: Option<&str>, vars: &BTreeMap<String, Value>) {
+    fn start(
+        &mut self,
+        operation: &str,
+        user: Option<&str>,
+        vars: &BTreeMap<String, Value>,
+        variables: Option<&BTreeMap<String, Value>>,
+    ) {
         if let Some(commands) = &self.commands {
             let _ = commands.send(Command::Start {
                 operation: operation.to_string(),
                 user: user.map(str::to_string),
                 vars: vars.clone(),
+                variables: variables.cloned(),
             });
         }
     }
@@ -220,10 +230,13 @@ fn run_worker(
                 operation,
                 user,
                 vars,
+                variables,
             } => {
                 let Some(operation) = resolved.operations.get(&operation) else {
                     continue;
                 };
+                let replaced = variables.as_ref().map(|set| with_variables(operation, set));
+                let operation = replaced.as_ref().unwrap_or(operation);
                 // The stored values are per session and in memory only: they
                 // land in the store's context, never on disk (§7.16).
                 store.set_var_overrides(vars);
@@ -246,6 +259,18 @@ fn run_worker(
             }
         }
     }
+}
+
+/// A copy of `operation` whose GraphQL variables are `set`.
+///
+/// The editor sends a complete set, so this replaces rather than merges; a
+/// non-GraphQL request is returned unchanged (its variables mean nothing).
+fn with_variables(operation: &Operation, set: &BTreeMap<String, Value>) -> Operation {
+    let mut operation = operation.clone();
+    if let Request::Graphql(request) = &mut operation.request {
+        request.variables = set.clone();
+    }
+    operation
 }
 
 fn lock(token: &Arc<Mutex<CancellationToken>>) -> MutexGuard<'_, CancellationToken> {
