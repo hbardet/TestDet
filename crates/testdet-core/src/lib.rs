@@ -13,6 +13,7 @@ pub mod diagnostic;
 pub mod engine;
 pub mod events;
 pub mod files;
+pub mod graphql;
 pub mod operation;
 pub mod outcome;
 pub mod redact;
