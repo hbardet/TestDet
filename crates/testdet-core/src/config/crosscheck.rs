@@ -18,7 +18,11 @@ use serde_json::Value;
 use crate::config::discover::Config;
 use crate::config::model::{HeaderMap, User};
 use crate::diagnostic::{Diagnostic, Diagnostics, Severity, Span, codes};
-use crate::operation::model::{Body, Operation, Request};
+use crate::graphql::GraphqlSchema;
+use crate::graphql::variables::{
+    ProblemKind, QueryError, VariableDef, validate_variables, variable_definitions,
+};
+use crate::operation::model::{Body, GraphqlRequest, Operation, Request};
 use crate::template::value::{Reference, Token, malformed, references};
 
 /// Validate every cross-file rule over the whole config.
@@ -47,6 +51,8 @@ pub fn crosscheck(config: &Config) -> Diagnostics {
     for (id, operation) in &config.operations {
         check_unused_files(id, operation, &scan_surface(operation), config, &mut out);
     }
+
+    check_graphql_variables(config, &mut out);
 
     sort(&mut out);
     out
@@ -293,6 +299,116 @@ fn check_per_user_logins(config: &Config, out: &mut Diagnostics) {
     }
 }
 
+/// Validate the default variable set and every preset of each GraphQL
+/// operation against the manifest's `graphqlSchema` (§7.15).
+///
+/// No schema configured skips the variable checks entirely: without one there
+/// is nothing to check against, and guessing types would reject valid files.
+fn check_graphql_variables(config: &Config, out: &mut Diagnostics) {
+    let Some(schema) = &config.graphql_schema else {
+        return;
+    };
+    for (id, operation) in &config.operations {
+        let Request::Graphql(request) = &operation.request else {
+            continue;
+        };
+        let file = config.operation_files.get(id).cloned();
+        let defs = match variable_definitions(&request.query, request.operation_name.as_deref()) {
+            Ok(defs) => defs,
+            Err(QueryError::Ambiguous) => {
+                out.push(Diagnostic {
+                    code: codes::E_MULTI_OPERATION,
+                    severity: Severity::Error,
+                    file: file.clone(),
+                    span: span_for_reference(config, &file, "request.query"),
+                    path: Some("request.query".to_string()),
+                    message: format!(
+                        "operation `{id}` declares several operations and no `operationName`"
+                    ),
+                    hint: Some("add `operationName` naming the operation to run".to_string()),
+                });
+                continue;
+            }
+            Err(err) => {
+                let reason = match err {
+                    QueryError::Parse(reason) => format!("does not parse: {reason}"),
+                    QueryError::NoOperation => "declares no operation".to_string(),
+                    QueryError::Ambiguous => unreachable!("handled above"),
+                };
+                out.push(Diagnostic {
+                    code: codes::E_GRAPHQL_QUERY,
+                    severity: Severity::Error,
+                    file: file.clone(),
+                    span: span_for_reference(config, &file, "request.query"),
+                    path: Some("request.query".to_string()),
+                    message: format!("query in `{id}` {reason}"),
+                    hint: None,
+                });
+                continue;
+            }
+        };
+
+        check_variable_set(
+            config,
+            &file,
+            &request.variables,
+            "request.variables",
+            &defs,
+            schema,
+            out,
+        );
+
+        for (name, preset) in &request.presets {
+            let path = format!("request.presets.{name}");
+            if name.trim().is_empty() {
+                out.push(Diagnostic {
+                    code: codes::E_GRAPHQL_PRESET,
+                    severity: Severity::Error,
+                    file: file.clone(),
+                    span: span_for_reference(config, &file, &path),
+                    path: Some(path.clone()),
+                    message: format!("operation `{id}` declares a preset with an empty name"),
+                    hint: Some("preset names are the `--preset` values".to_string()),
+                });
+            }
+            check_variable_set(config, &file, preset, &path, &defs, schema, out);
+        }
+    }
+}
+
+/// Report every problem in one variable set (the default `variables` or one
+/// preset) at `prefix.<variable>[.<path>]`.
+fn check_variable_set(
+    config: &Config,
+    file: &Option<PathBuf>,
+    values: &BTreeMap<String, Value>,
+    prefix: &str,
+    defs: &[VariableDef],
+    schema: &GraphqlSchema,
+    out: &mut Diagnostics,
+) {
+    for problem in validate_variables(schema, defs, values) {
+        let path = if problem.path.is_empty() {
+            prefix.to_string()
+        } else {
+            format!("{prefix}.{}", problem.path.join("."))
+        };
+        out.push(Diagnostic {
+            code: match problem.kind {
+                ProblemKind::Unknown => codes::E_GRAPHQL_VARIABLE_UNKNOWN,
+                ProblemKind::Missing => codes::E_GRAPHQL_VARIABLE_MISSING,
+                ProblemKind::Type => codes::E_GRAPHQL_VARIABLE_TYPE,
+            },
+            severity: Severity::Error,
+            file: file.clone(),
+            span: span_for_reference(config, file, &path),
+            path: Some(path),
+            message: problem.message,
+            hint: problem.hint,
+        });
+    }
+}
+
 /// Validate one `{{session.x}}` reference against every operation's captures
 /// and every user's login, allowing it when *any* of them satisfies it.
 fn check_session(
@@ -437,7 +553,9 @@ fn on_disk_path(path: &str) -> String {
         return path.to_string();
     }
     match path.split('.').next().unwrap_or(path) {
-        "query" | "variables" | "headers" | "path" | "body" | "method" => format!("request.{path}"),
+        "query" | "variables" | "presets" | "headers" | "path" | "body" | "method" => {
+            format!("request.{path}")
+        }
         _ => path.to_string(),
     }
 }
@@ -488,6 +606,7 @@ pub(crate) fn scan_surface(operation: &Operation) -> Value {
         Request::Graphql(request) => {
             doc.insert("query".to_string(), Value::String(request.query.clone()));
             doc.insert("variables".to_string(), json_object(&request.variables));
+            doc.insert("presets".to_string(), presets_object(request));
             doc.insert("headers".to_string(), headers_object(&request.headers));
         }
         Request::Http(request) => {
@@ -517,6 +636,18 @@ fn body_value(body: &Body) -> Value {
         Body::RawFile(path) => Value::String(path.clone()),
     };
     serde_json::json!({ "value": content })
+}
+
+/// The `presets` map as a JSON object of variable-set objects, so references
+/// inside a preset carry `presets.<name>.<variable>` paths.
+fn presets_object(request: &GraphqlRequest) -> Value {
+    Value::Object(
+        request
+            .presets
+            .iter()
+            .map(|(name, variables)| (name.clone(), json_object(variables)))
+            .collect(),
+    )
 }
 
 /// `BTreeMap<String, Value>` → JSON object, preserving key order.

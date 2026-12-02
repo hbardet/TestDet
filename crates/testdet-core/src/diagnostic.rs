@@ -230,6 +230,13 @@ pub mod codes {
     pub const E_FILE_TOO_LARGE: &str = "E_FILE_TOO_LARGE";
     pub const E_UNRESOLVED_REF: &str = "E_UNRESOLVED_REF";
     pub const E_MULTI_OPERATION: &str = "E_MULTI_OPERATION";
+    pub const E_GRAPHQL_SCHEMA: &str = "E_GRAPHQL_SCHEMA";
+    pub const E_GRAPHQL_QUERY: &str = "E_GRAPHQL_QUERY";
+    pub const E_GRAPHQL_VARIABLE_UNKNOWN: &str = "E_GRAPHQL_VARIABLE_UNKNOWN";
+    pub const E_GRAPHQL_VARIABLE_MISSING: &str = "E_GRAPHQL_VARIABLE_MISSING";
+    pub const E_GRAPHQL_VARIABLE_TYPE: &str = "E_GRAPHQL_VARIABLE_TYPE";
+    pub const E_GRAPHQL_PRESET: &str = "E_GRAPHQL_PRESET";
+    pub const E_UNKNOWN_PRESET: &str = "E_UNKNOWN_PRESET";
     pub const E_VERSION: &str = "E_VERSION";
     pub const E_DUPLICATE_KEY: &str = "E_DUPLICATE_KEY";
     pub const E_TRANSPORT: &str = "E_TRANSPORT";

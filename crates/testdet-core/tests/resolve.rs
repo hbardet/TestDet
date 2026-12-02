@@ -55,6 +55,7 @@ fn config_with(
         default_login,
         operation_files: BTreeMap::new(),
         documents: BTreeMap::new(),
+        graphql_schema: None,
     }
 }
 

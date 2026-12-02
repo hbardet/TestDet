@@ -18,11 +18,12 @@ use std::path::{Path, PathBuf};
 
 use crate::config::Document;
 use crate::config::crosscheck::crosscheck;
-use crate::config::model::{Manifest, SecretsDeclaration, User};
+use crate::config::model::{Manifest, OneOrMany, SecretsDeclaration, User};
 use crate::config::parse::{deserialize_validated, parse_manifest, parse_operation, parse_users};
 use crate::config::schema;
 use crate::config::validate::SchemaKind;
 use crate::diagnostic::{Diagnostic, Diagnostics, Severity, codes};
+use crate::graphql::GraphqlSchema;
 use crate::operation::model::Operation;
 
 /// How to locate the config: an explicit `--config` path, plus the working
@@ -63,6 +64,9 @@ pub struct Config {
     /// Operation file path → the parsed document, so cross-file diagnostics
     /// can attach exact spans without re-reading the file.
     pub documents: BTreeMap<PathBuf, Document>,
+    /// The merged GraphQL schema from the manifest's `graphqlSchema` files;
+    /// `None` when the manifest declares none or the files did not load.
+    pub graphql_schema: Option<GraphqlSchema>,
 }
 
 /// Locate the manifest file, returning its path.
@@ -228,6 +232,16 @@ fn build(opts: &LoadOptions) -> (Option<Config>, Diagnostics) {
         }
     }
 
+    // GraphQL schema (`graphqlSchema`): optional; one file or a list, merged
+    // into a single schema. A failure leaves the schema unset so the variable
+    // checks are skipped instead of reporting every variable as unknown.
+    let graphql_schema = load_graphql_schema(
+        &manifest.graphql_schema,
+        &root_dir,
+        &manifest_path,
+        &mut diagnostics,
+    );
+
     sort(&mut diagnostics);
 
     let config = Config {
@@ -240,8 +254,42 @@ fn build(opts: &LoadOptions) -> (Option<Config>, Diagnostics) {
         default_login,
         operation_files,
         documents,
+        graphql_schema,
     };
     (Some(config), diagnostics)
+}
+
+/// Load and merge the manifest's `graphqlSchema` files. Paths resolve
+/// against `root_dir`; a single declared path is accepted as one-element
+/// list by `OneOrMany`.
+fn load_graphql_schema(
+    declared: &OneOrMany<String>,
+    root_dir: &Path,
+    manifest_path: &Path,
+    diagnostics: &mut Diagnostics,
+) -> Option<GraphqlSchema> {
+    if declared.is_empty() {
+        return None;
+    }
+    let paths = declared
+        .iter()
+        .map(|path| root_dir.join(path))
+        .collect::<Vec<_>>();
+    match GraphqlSchema::load(&paths) {
+        Ok(schema) => Some(schema),
+        Err(err) => {
+            diagnostics.push(Diagnostic {
+                code: codes::E_GRAPHQL_SCHEMA,
+                severity: Severity::Error,
+                file: Some(manifest_path.to_path_buf()),
+                span: None,
+                path: Some("graphqlSchema".to_string()),
+                message: format!("cannot load the GraphQL schema: {err}"),
+                hint: Some("schema paths resolve against the config directory".to_string()),
+            });
+            None
+        }
+    }
 }
 
 /// Resolve an explicit `--config` path: a directory resolves to

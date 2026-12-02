@@ -66,6 +66,7 @@ fn resolved_for(base_url: &str, root: PathBuf) -> Arc<Resolved> {
         default_login: None,
         operation_files: BTreeMap::new(),
         documents: BTreeMap::new(),
+        graphql_schema: None,
     };
 
     Arc::new(resolve(&config, None, &[]).expect("fixture config resolves"))
