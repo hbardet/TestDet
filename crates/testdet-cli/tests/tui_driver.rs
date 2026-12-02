@@ -296,3 +296,131 @@ fn quitting_while_a_request_hangs_does_not_wait_for_the_timeout() {
         "quitting cancelled the request instead of waiting for the timeout: {elapsed:?}"
     );
 }
+
+// --- The editor's scratch set replaces the operation's variables for one run ---
+
+use std::collections::BTreeMap;
+
+/// A GraphQL config whose one query declares a single `ID!` variable.
+fn graphql_wire_fixture(server: &str) -> (TempDir, LoadOptions) {
+    let root = TempDir::new().expect("a temp directory");
+    let write = |relative: &str, content: &str| {
+        let file = root.path().join(relative);
+        fs::create_dir_all(file.parent().expect("has a parent")).expect("create the fixture dir");
+        fs::write(&file, content).expect("write the fixture file");
+    };
+    write(
+        "testdet/testdet.yaml",
+        &format!(
+            "version: 1\n\
+             name: scratch-vars\n\
+             defaultEnvironment: local\n\
+             collections: [ops]\n\
+             environments:\n\
+             \x20 local:\n\
+             \x20   baseUrl: {server}\n"
+        ),
+    );
+    write(
+        "testdet/ops/user.yaml",
+        "id: user\n\
+         request:\n\
+         \x20 kind: graphql\n\
+         \x20 query: |\n\
+         \x20   query User($id: ID!) {\n\
+         \x20     user(id: $id) { id }\n\
+         \x20   }\n\
+         \x20 variables:\n\
+         \x20   id: \"default\"\n",
+    );
+    let manifest = root.path().join("testdet/testdet.yaml");
+    let loader = LoadOptions {
+        config: Some(manifest),
+        cwd: root.path().to_path_buf(),
+        env: None,
+    };
+    (root, loader)
+}
+
+/// Start one run and block until the driver reports it finished.
+fn start_and_wait(
+    driver: &mut ExecutorDriver,
+    variables: Option<&BTreeMap<String, serde_json::Value>>,
+) {
+    driver.start("user", None, &BTreeMap::new(), variables);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if driver
+            .events()
+            .iter()
+            .any(|event| matches!(event, Event::Finished { .. }))
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the run did not finish within 10s"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The `variables` object of the one request the server received.
+fn received_variables(runtime: &tokio::runtime::Runtime, server: &MockServer) -> serde_json::Value {
+    let requests = runtime
+        .block_on(server.received_requests())
+        .expect("the mock records requests");
+    assert_eq!(requests.len(), 1, "exactly one request reached the server");
+    let body: serde_json::Value = requests[0].body_json().expect("the GraphQL body is JSON");
+    body["variables"].clone()
+}
+
+fn graphql_server(runtime: &tokio::runtime::Runtime) -> MockServer {
+    let server = runtime.block_on(MockServer::start());
+    runtime.block_on(
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": {} })))
+            .mount(&server),
+    );
+    server
+}
+
+#[test]
+fn start_with_variables_replaces_request_variables() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a test runtime");
+    let server = graphql_server(&runtime);
+    let (_root, loader) = graphql_wire_fixture(&server.uri());
+    let mut driver = driver(&loader);
+
+    let scratch = BTreeMap::from([("id".to_string(), json!("scratch"))]);
+    start_and_wait(&mut driver, Some(&scratch));
+
+    assert_eq!(
+        received_variables(&runtime, &server),
+        json!({ "id": "scratch" }),
+        "the scratch set is sent whole, never merged with the default one"
+    );
+}
+
+#[test]
+fn start_without_variables_keeps_the_operation_set() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a test runtime");
+    let server = graphql_server(&runtime);
+    let (_root, loader) = graphql_wire_fixture(&server.uri());
+    let mut driver = driver(&loader);
+
+    start_and_wait(&mut driver, None);
+
+    assert_eq!(
+        received_variables(&runtime, &server),
+        json!({ "id": "default" }),
+        "a plain Enter still sends the operation's own variables"
+    );
+}

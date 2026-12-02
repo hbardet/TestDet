@@ -55,6 +55,7 @@ fn config_with(
         default_login,
         operation_files: BTreeMap::new(),
         documents: BTreeMap::new(),
+        graphql_schema: None,
     }
 }
 
@@ -84,6 +85,7 @@ fn graphql_op(headers: HeaderMap, vars: BTreeMap<String, Value>) -> Operation {
             query: "query { user { id } }".into(),
             operation_name: None,
             variables: BTreeMap::new(),
+            presets: Default::default(),
             headers,
         }),
         vars,

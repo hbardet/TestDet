@@ -436,6 +436,7 @@ fn introspection_operation(legacy: bool) -> Operation {
             query: introspection_query(legacy).to_string(),
             operation_name: None,
             variables: Default::default(),
+            presets: Default::default(),
             headers: Default::default(),
         }),
         vars: Default::default(),

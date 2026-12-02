@@ -66,6 +66,7 @@ fn resolved_for(base_url: &str, root: PathBuf) -> Arc<Resolved> {
         default_login: None,
         operation_files: BTreeMap::new(),
         documents: BTreeMap::new(),
+        graphql_schema: None,
     };
 
     Arc::new(resolve(&config, None, &[]).expect("fixture config resolves"))
@@ -91,6 +92,7 @@ fn graphql_upload(encoding: FileEncoding) -> Operation {
             query: "mutation ($file: Upload!) { upload(file: $file) { id } }".to_string(),
             operation_name: None,
             variables: BTreeMap::from([("file".to_string(), json!("{{file.avatar}}"))]),
+            presets: Default::default(),
             headers: HeaderMap::default(),
         }),
         vars: BTreeMap::new(),

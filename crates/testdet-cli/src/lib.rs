@@ -111,6 +111,10 @@ struct RunCli {
     /// A template variable override (`--var key=value`), highest precedence.
     #[arg(long = "var", value_name = "KEY=VALUE", value_parser = parse_var)]
     vars: Vec<(String, String)>,
+    /// Run each GraphQL operation with the named variable preset instead of
+    /// its default `variables`.
+    #[arg(long, value_name = "NAME")]
+    preset: Option<String>,
     /// Output format: `text`, `json` (ndjson for 2+ operations) or `ndjson`.
     #[arg(long, value_enum, default_value = "text")]
     format: Format,
@@ -279,6 +283,7 @@ pub fn run(argv: Vec<OsString>) -> u8 {
                 user: args.user,
                 env: args.env,
                 vars: args.vars,
+                preset: args.preset,
                 format,
                 no_body: args.no_body,
                 timeout: args.timeout,

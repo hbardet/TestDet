@@ -19,10 +19,10 @@ use testdet_core::RunContext;
 use testdet_core::config::{Config, LoadOptions, USERS_SURFACE, load_config, resolve};
 use testdet_core::diagnostic::{Diagnostic, Diagnostics, Severity, codes, render_text};
 use testdet_core::execute;
-use testdet_core::operation::model::Operation;
+use testdet_core::operation::model::{GraphqlRequest, Operation, Request};
 use testdet_core::outcome::{Outcome, TransportKind};
 use testdet_core::redact::redactor_for;
-use testdet_core::secrets::required_vars_for;
+use testdet_core::secrets::required_vars_for_operations;
 use testdet_core::session::{SessionStore, execute_for_user};
 
 use crate::exit::Exit;
@@ -50,6 +50,9 @@ pub struct RunArgs {
     pub env: Option<String>,
     /// `--var k=v` overrides, the top template-variable layer.
     pub vars: Vec<(String, String)>,
+    /// `--preset`: replace each GraphQL operation's `variables` with this
+    /// named preset (spec §7.15). The two never merge.
+    pub preset: Option<String>,
     /// `--format`: text, json or ndjson.
     pub format: Format,
     /// `--no-body`: do not keep response bodies (`body: null`, size kept).
@@ -91,6 +94,19 @@ pub fn run(args: RunArgs) -> (Exit, String) {
         Err(diagnostics) => return (Exit::Usage, render_text(&diagnostics)),
     };
 
+    // A preset is chosen before anything resolves, so a name no selected
+    // operation declares fails before the first request.
+    let mut selected_ops: Vec<Operation> = selected
+        .iter()
+        .filter_map(|id| config.operations.get(id).cloned())
+        .collect();
+    if let Some(preset) = args.preset.as_deref() {
+        selected_ops = match apply_preset(&config, selected_ops, preset) {
+            Ok(operations) => operations,
+            Err(diagnostics) => return (Exit::ConfigInvalid, render_text(&diagnostics)),
+        };
+    }
+
     if let Some(user) = &args.user
         && !config.users.contains_key(user)
     {
@@ -103,10 +119,12 @@ pub fn run(args: RunArgs) -> (Exit, String) {
     };
 
     // A declared-but-unset secret would otherwise be sent as an empty string.
-    // Refuse before the first request (exit 1), naming variable and file.
+    // Refuse before the first request (exit 1), naming variable and file. The
+    // check runs over the operations that will be sent, after `--preset`
+    // replaced their variables, so an unused preset's secret is not required.
     let unset = unset_secrets(
         &config,
-        &selected,
+        &selected_ops,
         args.env.as_deref(),
         args.user.as_deref(),
     );
@@ -127,10 +145,7 @@ pub fn run(args: RunArgs) -> (Exit, String) {
     // One store for the whole run: cookies and captured variables persist
     // across operations, which is what makes capture-between-operations work.
     let mut store = SessionStore::new(ctx);
-    let operations: Vec<&Operation> = selected
-        .iter()
-        .filter_map(|id| config.operations.get(id))
-        .collect();
+    let operations: Vec<&Operation> = selected_ops.iter().collect();
 
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -149,6 +164,76 @@ pub fn run(args: RunArgs) -> (Exit, String) {
 
     let exit = worst_exit(&outcomes, false);
     (exit, render(&outcomes, args.format))
+}
+
+/// Replace each selected GraphQL operation's `variables` with the named
+/// preset. A preset is a complete variable set, so the default `variables`
+/// are dropped, not merged (§7.15). Any operation lacking the preset is an
+/// error, and HTTP operations cannot carry presets at all.
+pub fn apply_preset(
+    config: &Config,
+    operations: Vec<Operation>,
+    preset: &str,
+) -> Result<Vec<Operation>, Diagnostics> {
+    let mut diagnostics = Diagnostics::new();
+    let mut out = Vec::with_capacity(operations.len());
+
+    for mut operation in operations {
+        let file = config.operation_files.get(&operation.id).cloned();
+        let Request::Graphql(request) = &operation.request else {
+            diagnostics.push(Diagnostic {
+                code: codes::E_UNKNOWN_PRESET,
+                severity: Severity::Error,
+                file,
+                span: None,
+                path: None,
+                message: format!(
+                    "`--preset` was given but operation `{}` is an HTTP request",
+                    operation.id
+                ),
+                hint: Some("presets only apply to GraphQL operations: drop `--preset`".to_string()),
+            });
+            continue;
+        };
+        let Some(variables) = request.presets.get(preset).cloned() else {
+            diagnostics.push(Diagnostic {
+                code: codes::E_UNKNOWN_PRESET,
+                severity: Severity::Error,
+                file,
+                span: None,
+                path: None,
+                message: format!("operation `{}` has no preset `{preset}`", operation.id),
+                hint: Some(preset_hint(request)),
+            });
+            continue;
+        };
+        if let Request::Graphql(request) = &mut operation.request {
+            request.variables = variables;
+        }
+        out.push(operation);
+    }
+
+    if diagnostics.is_empty() {
+        Ok(out)
+    } else {
+        Err(diagnostics)
+    }
+}
+
+/// The preset names an operation declares, for the `E_UNKNOWN_PRESET` hint.
+fn preset_hint(request: &GraphqlRequest) -> String {
+    if request.presets.is_empty() {
+        return "this operation declares no presets".to_string();
+    }
+    format!(
+        "available presets: {}",
+        request
+            .presets
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
 
 /// Resolve the selection to an ordered, deduplicated list of operation ids.
@@ -486,11 +571,25 @@ pub(crate) fn unknown_user(user: &str, config: &Config) -> Diagnostics {
 /// (`E_UNKNOWN_ENV`), so only the declared-but-unset case is handled here.
 fn unset_secrets(
     config: &Config,
-    selected: &[String],
+    operations: &[Operation],
     env: Option<&str>,
     user: Option<&str>,
 ) -> Diagnostics {
-    let requirements = required_vars_for(config, env);
+    // The run sends `variables` only: `--preset` already replaced them, and
+    // presets are never serialized into the request. Drop them before
+    // collecting requirements so an unselected preset's secret is not
+    // required.
+    let sent: Vec<Operation> = operations
+        .iter()
+        .map(|operation| {
+            let mut operation = operation.clone();
+            if let Request::Graphql(request) = &mut operation.request {
+                request.presets.clear();
+            }
+            operation
+        })
+        .collect();
+    let requirements = required_vars_for_operations(config, env, &sent);
     let declaration: PathBuf = config
         .root_dir
         .join("secrets")
@@ -501,12 +600,12 @@ fn unset_secrets(
         if !requirement.declared || requirement.set {
             continue;
         }
-        let used = requirement.used_by.iter().any(|id| {
-            selected.iter().any(|selected| selected == id)
-                // A secret reachable only from `users.yaml` is required exactly
-                // when an authenticated run could send it (F4).
-                || (id == USERS_SURFACE && user.is_some())
-        });
+        // Every surface here belongs to an operation being sent or to the
+        // manifest; only `users.yaml` needs an authenticated run (F4).
+        let used = requirement
+            .used_by
+            .iter()
+            .any(|owner| owner != USERS_SURFACE || user.is_some());
         if !used {
             continue;
         }
@@ -573,6 +672,7 @@ mod tests {
             user: None,
             env: None,
             vars: Vec::new(),
+            preset: None,
             format: Format::Text,
             no_body: false,
             timeout: None,

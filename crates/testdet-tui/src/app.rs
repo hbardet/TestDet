@@ -13,7 +13,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout};
 use testdet_core::Event;
 use testdet_core::config::{Config, Resolved};
-use testdet_core::operation::model::Operation;
+use testdet_core::operation::model::{Operation, Request};
 use testdet_core::outcome::Outcome;
 use testdet_core::redact::Redactor;
 use testdet_core::serde_json::Value;
@@ -25,6 +25,7 @@ use crate::request_pane;
 use crate::response_pane::{self, Tab};
 use crate::tree;
 use crate::var_store::VarStore;
+use crate::variables::{EditorMode, PresetChoice, PresetPicker, VariableEditor};
 
 /// What a key press asks the frontend to do.
 ///
@@ -37,6 +38,8 @@ pub enum Action {
     None,
     /// Run the named operation.
     Run(String),
+    /// Run the named operation with this variable set instead of its own.
+    RunWithVariables(String, BTreeMap<String, Value>),
     /// Leave the UI.
     Quit,
     /// Cancel the in-flight run.
@@ -90,6 +93,8 @@ pub struct App {
     pub(crate) redactor: Arc<Redactor>,
     /// The user picker, while `u` has it open.
     pub(crate) picker: Option<Picker>,
+    /// The GraphQL variable editor, while `v` has it open.
+    pub(crate) editor: Option<VariableEditor>,
 }
 
 impl App {
@@ -120,6 +125,7 @@ impl App {
             vars: VarStore::new(),
             redactor: Arc::new(Redactor::new()),
             picker: None,
+            editor: None,
         }
     }
 
@@ -156,9 +162,22 @@ impl App {
 
         let [request, response] =
             Layout::vertical([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(right);
-        request_pane::draw(self, frame, request);
+        if let Some(editor) = self.editor() {
+            // The editor takes the bottom of the request pane; the query keeps
+            // the rest, so it stays readable while variables are edited.
+            let [query, variables_area] = Layout::vertical([
+                Constraint::Min(3),
+                Constraint::Length(crate::variables::height(editor)),
+            ])
+            .areas(request);
+            request_pane::draw(self, frame, query);
+            crate::variables::draw(self, frame, variables_area);
+        } else {
+            request_pane::draw(self, frame, request);
+        }
         response_pane::draw(self, frame, response);
         picker::draw(self, frame, frame.area());
+        crate::variables::draw_picker(self, frame, frame.area());
     }
 
     /// Feed one engine event into the app.
@@ -305,6 +324,260 @@ impl App {
             });
         vars.extend(self.vars.as_overrides());
         vars
+    }
+
+    /// Open the variable editor for the selection (`v`).
+    ///
+    /// Only GraphQL requests have variables, and only when no run is in
+    /// flight: the scratch set belongs to the run it would start.
+    pub(crate) fn open_variable_editor(&mut self) {
+        if self.running.is_some() {
+            self.status = Some("cannot edit variables while a run is in flight".to_string());
+            return;
+        }
+        let Some(id) = self.selected_operation().map(str::to_string) else {
+            return;
+        };
+        let Some(operation) = self.config.operations.get(&id) else {
+            return;
+        };
+        let Request::Graphql(request) = &operation.request else {
+            self.status = Some(format!(
+                "`{id}` is an HTTP request: there are no GraphQL variables to edit"
+            ));
+            return;
+        };
+        let schema_present = self.config.graphql_schema.is_some();
+        let mut editor = VariableEditor::open(&id, request, schema_present);
+        editor.revalidate(self.config.graphql_schema.as_ref());
+        self.status = editor.query_error.clone();
+        self.editor = Some(editor);
+    }
+
+    /// Whether the variable editor has the keyboard.
+    pub(crate) fn editing_variables(&self) -> bool {
+        self.editor.is_some()
+    }
+
+    /// The open variable editor, if `v` opened one.
+    pub(crate) fn editor(&self) -> Option<&VariableEditor> {
+        self.editor.as_ref()
+    }
+
+    /// Replace the rows with a preset's complete set, or with the default one.
+    ///
+    /// A set is always adopted whole: presets never merge with `variables`.
+    pub(crate) fn choose_preset(&mut self, choice: PresetChoice) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let Some(operation) = self.config.operations.get(&editor.operation) else {
+            return;
+        };
+        let Request::Graphql(request) = &operation.request else {
+            return;
+        };
+        let values = match &choice {
+            PresetChoice::Default => request.variables.clone(),
+            PresetChoice::Preset(name) => request.presets.get(name).cloned().unwrap_or_default(),
+            PresetChoice::Empty => BTreeMap::new(),
+        };
+        editor.adopt(&values, choice);
+        editor.revalidate(self.config.graphql_schema.as_ref());
+    }
+
+    /// Open the preset picker with the cursor on the current source.
+    pub(crate) fn open_preset_picker(&mut self) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let Some(operation) = self.config.operations.get(&editor.operation) else {
+            return;
+        };
+        let Request::Graphql(request) = &operation.request else {
+            return;
+        };
+        let mut options = vec![PresetChoice::Default];
+        options.extend(request.presets.keys().cloned().map(PresetChoice::Preset));
+        options.push(PresetChoice::Empty);
+        let source = editor.source.clone();
+        let cursor = options
+            .iter()
+            .position(|option| *option == source)
+            .unwrap_or(0);
+        editor.picker = Some(PresetPicker { options, cursor });
+    }
+
+    /// Move the preset picker's cursor down one row.
+    pub(crate) fn preset_picker_next(&mut self) {
+        if let Some(picker) = self
+            .editor
+            .as_mut()
+            .and_then(|editor| editor.picker.as_mut())
+            && picker.cursor + 1 < picker.options.len()
+        {
+            picker.cursor += 1;
+        }
+    }
+
+    /// Move the preset picker's cursor up one row.
+    pub(crate) fn preset_picker_previous(&mut self) {
+        if let Some(picker) = self
+            .editor
+            .as_mut()
+            .and_then(|editor| editor.picker.as_mut())
+        {
+            picker.cursor = picker.cursor.saturating_sub(1);
+        }
+    }
+
+    /// Adopt the preset under the picker's cursor and close it.
+    pub(crate) fn preset_picker_confirm(&mut self) {
+        let choice = self
+            .editor
+            .as_ref()
+            .and_then(|editor| editor.picker.as_ref())
+            .and_then(|picker| picker.options.get(picker.cursor).cloned());
+        if let Some(choice) = choice {
+            self.choose_preset(choice);
+        }
+    }
+
+    /// Close the preset picker, keeping the current set.
+    pub(crate) fn preset_picker_cancel(&mut self) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.picker = None;
+        }
+    }
+
+    /// Move the row cursor by `delta`, clamped to the rows.
+    pub(crate) fn move_row(&mut self, delta: isize) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let last = editor.rows.len().saturating_sub(1);
+        if editor.rows.is_empty() {
+            return;
+        }
+        let moved = editor.selected as isize + delta;
+        editor.selected = moved.clamp(0, last as isize) as usize;
+    }
+
+    /// Open the selected row's value for editing, as JSON text.
+    pub(crate) fn start_edit_value(&mut self) {
+        let Some(buffer) = self
+            .editor
+            .as_ref()
+            .and_then(|editor| editor.selected_value_text())
+        else {
+            self.status = Some("nothing to edit: press `a` to add a variable".to_string());
+            return;
+        };
+        // A censored value must not become readable by pressing Enter: open an
+        // empty buffer instead, and a commit of it keeps the value unchanged.
+        let buffer = if self.scrub(&buffer) == buffer {
+            buffer
+        } else {
+            String::new()
+        };
+        if let Some(editor) = self.editor.as_mut() {
+            editor.mode = EditorMode::EditValue { buffer };
+        }
+    }
+
+    /// Type one character into the open prompt.
+    pub(crate) fn push_editor_char(&mut self, character: char) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.push(character);
+        }
+    }
+
+    /// Drop one character from the open prompt.
+    pub(crate) fn pop_editor_char(&mut self) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.pop();
+        }
+    }
+
+    /// Abandon the open prompt, keeping the rows as they were.
+    pub(crate) fn cancel_editor_mode(&mut self) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.mode = EditorMode::Browse;
+        }
+    }
+
+    /// Commit the open prompt; `true` when nothing is left to type.
+    ///
+    /// JSON is parsed strictly: a bare `abc` is not the string `"abc"`, and
+    /// a rejected buffer keeps its prompt open so nothing is silently lost.
+    pub(crate) fn commit_buffer(&mut self) -> bool {
+        let Some(editor) = self.editor.as_mut() else {
+            return true;
+        };
+        match editor.commit() {
+            Ok(()) => {
+                editor.revalidate(self.config.graphql_schema.as_ref());
+                !editor.is_typing()
+            }
+            Err(message) => {
+                self.status = Some(message);
+                false
+            }
+        }
+    }
+
+    /// Start typing a new variable's name.
+    pub(crate) fn start_add(&mut self) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.mode = EditorMode::AddName {
+                buffer: String::new(),
+            };
+        }
+    }
+
+    /// Delete the selected row. The set is scratch, so nothing confirms it.
+    pub(crate) fn start_delete(&mut self) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        if editor.rows.is_empty() {
+            return;
+        }
+        let index = editor.selected;
+        editor.rows.remove(index);
+        editor.selected = index.min(editor.rows.len().saturating_sub(1));
+        editor.scratch = true;
+        editor.revalidate(self.config.graphql_schema.as_ref());
+    }
+
+    /// Close the editor and discard the scratch set.
+    pub(crate) fn close_editor(&mut self) {
+        self.editor = None;
+    }
+
+    /// `Ctrl-R`: run the selection with the scratch set.
+    ///
+    /// A set with problems, or a value still being typed, never runs: the
+    /// schema said it would fail, so the request is not sent.
+    pub(crate) fn run_scratch(&mut self) -> Action {
+        let Some(editor) = self.editor.as_ref() else {
+            return Action::None;
+        };
+        if self.running.is_some() {
+            return Action::None;
+        }
+        // A buffer that would not commit already reported why it was rejected.
+        if editor.is_typing() {
+            return Action::None;
+        }
+        if !editor.can_run() {
+            self.status = Some("fix variables before running".to_string());
+            return Action::None;
+        }
+        let operation = editor.operation.clone();
+        let variables = editor.scratch_variables();
+        self.running = Some(operation.clone());
+        Action::RunWithVariables(operation, variables)
     }
 
     pub(crate) fn config(&self) -> &Config {
@@ -631,5 +904,322 @@ fn is_censored(value: &Value) -> bool {
         Value::Array(items) => items.iter().any(is_censored),
         Value::Object(map) => map.values().any(is_censored),
         Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{app_for, fixture_env, fixture_graphql};
+    use testdet_core::serde_json::json;
+
+    /// The names of the editor's rows, in display order.
+    fn row_names(app: &App) -> Vec<String> {
+        app.editor()
+            .expect("the editor is open")
+            .rows
+            .iter()
+            .map(|row| row.name.clone())
+            .collect()
+    }
+
+    /// The set a run would send, as the editor holds it.
+    fn row_values(app: &App) -> BTreeMap<String, Value> {
+        app.editor()
+            .expect("the editor is open")
+            .scratch_variables()
+    }
+
+    /// Put a buffer into the open prompt, as typing would.
+    fn type_into(app: &mut App, mode: EditorMode) {
+        app.editor.as_mut().expect("the editor is open").mode = mode;
+    }
+
+    fn open(fixture: &crate::test_support::Fixture) -> App {
+        let mut app = app_for(fixture);
+        app.open_variable_editor();
+        app
+    }
+
+    #[test]
+    fn v_opens_only_for_graphql() {
+        let fixture = fixture_env("editor-http");
+        let mut app = app_for(&fixture);
+
+        app.open_variable_editor();
+
+        assert!(app.editor().is_none(), "an HTTP request has no variables");
+        assert!(
+            app.status().unwrap_or_default().contains("HTTP request"),
+            "the status says why: {:?}",
+            app.status()
+        );
+    }
+
+    #[test]
+    fn editor_starts_from_default_variables_in_name_order() {
+        let fixture = fixture_graphql("editor-default", true);
+        let app = open(&fixture);
+        let editor = app.editor().expect("the editor is open");
+
+        assert_eq!(row_names(&app), ["filter"]);
+        assert_eq!(editor.source, PresetChoice::Default);
+        assert_eq!(editor.mode, EditorMode::Browse);
+        assert!(editor.schema_present);
+        assert!(editor.problems.is_empty());
+        assert_eq!(row_values(&app)["filter"], json!({"tag": "new"}));
+    }
+
+    #[test]
+    fn choosing_a_preset_copies_it_and_marks_source() {
+        let fixture = fixture_graphql("editor-preset", true);
+        let mut app = open(&fixture);
+
+        app.choose_preset(PresetChoice::Preset("bob".to_string()));
+
+        assert_eq!(
+            row_values(&app)["filter"],
+            json!({"tag": "bob", "limit": 5})
+        );
+        let editor = app.editor().expect("the editor is open");
+        assert_eq!(editor.source, PresetChoice::Preset("bob".to_string()));
+        assert_eq!(editor.title(), "Variables — preset: bob");
+        assert!(!editor.scratch);
+    }
+
+    #[test]
+    fn choosing_empty_clears_rows() {
+        let fixture = fixture_graphql("editor-empty", true);
+        let mut app = open(&fixture);
+
+        app.choose_preset(PresetChoice::Empty);
+
+        assert!(row_names(&app).is_empty());
+        assert!(row_values(&app).is_empty());
+    }
+
+    #[test]
+    fn editing_a_value_requires_strict_json() {
+        let fixture = fixture_graphql("editor-json", true);
+        let mut app = open(&fixture);
+
+        app.start_edit_value();
+        assert!(matches!(
+            app.editor().expect("the editor is open").mode,
+            EditorMode::EditValue { .. }
+        ));
+
+        // A bare word is not a string: the commit is refused, nothing changes.
+        type_into(
+            &mut app,
+            EditorMode::EditValue {
+                buffer: "abc".into(),
+            },
+        );
+        assert!(!app.commit_buffer());
+        assert!(
+            app.status().unwrap_or_default().contains("not valid JSON"),
+            "the status explains the refusal: {:?}",
+            app.status()
+        );
+        assert_eq!(row_values(&app)["filter"], json!({"tag": "new"}));
+
+        type_into(
+            &mut app,
+            EditorMode::EditValue {
+                buffer: "\"abc\"".into(),
+            },
+        );
+        assert!(app.commit_buffer());
+        assert_eq!(row_values(&app)["filter"], json!("abc"));
+        assert!(app.editor().expect("the editor is open").scratch);
+
+        type_into(&mut app, EditorMode::EditValue { buffer: "5".into() });
+        assert!(app.commit_buffer());
+        assert_eq!(row_values(&app)["filter"], json!(5));
+    }
+
+    #[test]
+    fn add_requires_a_unique_non_empty_name() {
+        let fixture = fixture_graphql("editor-add", true);
+        let mut app = open(&fixture);
+
+        app.start_add();
+        type_into(
+            &mut app,
+            EditorMode::AddName {
+                buffer: "filter".into(),
+            },
+        );
+        assert!(!app.commit_buffer());
+        assert!(
+            app.status()
+                .unwrap_or_default()
+                .contains("already a variable"),
+            "a duplicate name is refused: {:?}",
+            app.status()
+        );
+
+        type_into(
+            &mut app,
+            EditorMode::AddName {
+                buffer: "  ".into(),
+            },
+        );
+        assert!(!app.commit_buffer());
+        assert!(app.status().unwrap_or_default().contains("needs a name"));
+
+        type_into(
+            &mut app,
+            EditorMode::AddName {
+                buffer: "limit".into(),
+            },
+        );
+        assert!(
+            !app.commit_buffer(),
+            "a name still needs its value before the prompt closes"
+        );
+        assert_eq!(row_names(&app), ["filter"]);
+
+        app.push_editor_char('5');
+        assert!(app.commit_buffer());
+        assert_eq!(row_names(&app), ["filter", "limit"]);
+        assert_eq!(app.editor().expect("the editor is open").selected, 1);
+    }
+
+    #[test]
+    fn delete_removes_without_confirmation_and_clamps_selection() {
+        let fixture = fixture_graphql("editor-delete", true);
+        let mut app = open(&fixture);
+
+        app.start_delete();
+        assert!(row_names(&app).is_empty());
+        let editor = app.editor().expect("the editor is open");
+        assert_eq!(editor.selected, 0);
+        assert!(editor.scratch);
+
+        // Two rows, the last selected: deleting it clamps onto the one left.
+        app.choose_preset(PresetChoice::Default);
+        app.start_add();
+        type_into(
+            &mut app,
+            EditorMode::AddName {
+                buffer: "limit".into(),
+            },
+        );
+        app.commit_buffer();
+        app.push_editor_char('2');
+        assert!(app.commit_buffer());
+        assert_eq!(app.editor().expect("the editor is open").selected, 1);
+
+        app.start_delete();
+        assert_eq!(row_names(&app), ["filter"]);
+        assert_eq!(app.editor().expect("the editor is open").selected, 0);
+    }
+
+    #[test]
+    fn closing_the_editor_discards_scratch_and_reopening_resets_to_default() {
+        let fixture = fixture_graphql("editor-discard", true);
+        let mut app = open(&fixture);
+
+        type_into(&mut app, EditorMode::EditValue { buffer: "5".into() });
+        assert!(app.commit_buffer());
+        assert!(row_values(&app)["filter"] == json!(5));
+
+        app.close_editor();
+        assert!(app.editor().is_none());
+
+        app.open_variable_editor();
+        assert_eq!(row_values(&app)["filter"], json!({"tag": "new"}));
+        assert!(!app.editor().expect("the editor is open").scratch);
+    }
+
+    #[test]
+    fn tree_enter_still_runs_default_variables_after_preset_choice() {
+        let fixture = fixture_graphql("editor-enter", true);
+        let mut app = open(&fixture);
+        app.choose_preset(PresetChoice::Preset("bob".to_string()));
+        app.close_editor();
+
+        let action = keys::handle_key(
+            &mut app,
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        );
+
+        assert_eq!(action, Action::Run("listProducts".to_string()));
+        assert_eq!(app.running_operation(), Some("listProducts"));
+    }
+
+    #[test]
+    fn live_validation_marks_wrong_type_rows() {
+        let fixture = fixture_graphql("editor-validate", true);
+        let mut app = open(&fixture);
+
+        type_into(
+            &mut app,
+            EditorMode::EditValue {
+                buffer: r#"{"tag": "bob", "limit": "5"}"#.into(),
+            },
+        );
+        assert!(app.commit_buffer());
+
+        let editor = app.editor().expect("the editor is open");
+        assert!(!editor.problems.is_empty(), "the schema rejects `limit`");
+        let problem = editor.problem_for("filter").expect("the row is marked");
+        assert_eq!(
+            problem.path,
+            ["filter", "limit"],
+            "the problem names the field"
+        );
+        assert!(
+            problem.message.contains("Int"),
+            "the problem names the type"
+        );
+        assert!(!editor.can_run());
+    }
+
+    #[test]
+    fn live_validation_without_schema_only_checks_json() {
+        let fixture = fixture_graphql("editor-noschema", false);
+        let mut app = open(&fixture);
+        assert!(!app.editor().expect("the editor is open").schema_present);
+
+        type_into(
+            &mut app,
+            EditorMode::EditValue {
+                buffer: r#"{"limit": "5"}"#.into(),
+            },
+        );
+        assert!(app.commit_buffer());
+
+        assert!(
+            app.editor()
+                .expect("the editor is open")
+                .problems
+                .is_empty(),
+            "without a schema only the JSON parse is checked"
+        );
+    }
+
+    #[test]
+    fn run_scratch_is_blocked_while_problems_exist() {
+        let fixture = fixture_graphql("editor-blocked", true);
+        let mut app = open(&fixture);
+        type_into(
+            &mut app,
+            EditorMode::EditValue {
+                buffer: r#"{"tag": "bob", "limit": "5"}"#.into(),
+            },
+        );
+        app.commit_buffer();
+
+        let action = app.run_scratch();
+
+        assert_eq!(action, Action::None);
+        assert_eq!(app.status(), Some("fix variables before running"));
+        assert!(app.running_operation().is_none(), "nothing was started");
     }
 }

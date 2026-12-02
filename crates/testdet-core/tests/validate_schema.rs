@@ -170,3 +170,42 @@ fn an_unknown_http_key_gets_a_did_you_mean_hint() {
         "hint suggests `method`, got: {unknown:?}"
     );
 }
+
+#[test]
+fn graphql_schema_accepts_one_path_or_a_list_and_rejects_a_scalar() {
+    for source in [
+        "version: 1\ncollections: []\ngraphqlSchema: ./schema.graphql\n",
+        "version: 1\ncollections: []\ngraphqlSchema:\n  - ./a.graphql\n  - ./b.graphql\n",
+    ] {
+        let diags = validate_manifest_str(source);
+        assert!(diags.is_empty(), "`{source}` is valid, got: {diags:?}");
+    }
+
+    let diags = validate_manifest_str("version: 1\ncollections: []\ngraphqlSchema: 5\n");
+    assert!(
+        diags.iter().any(|d| {
+            d.code == codes::E_WRONG_TYPE && d.path.as_deref() == Some("graphqlSchema")
+        }),
+        "a number is not a schema path, got: {diags:?}"
+    );
+}
+
+#[test]
+fn graphql_presets_are_objects_of_variable_sets() {
+    let valid = "id: op\nrequest:\n  kind: graphql\n  query: 'query { a }'\n  presets:\n    alice:\n      id: '1'\n      filter:\n        tag: new\n";
+    let diags = validate_operation_str(valid);
+    assert!(diags.is_empty(), "valid presets, got: {diags:?}");
+
+    let invalid =
+        "id: op\nrequest:\n  kind: graphql\n  query: 'query { a }'\n  presets:\n    alice: 5\n";
+    let diags = validate_operation_str(invalid);
+    assert!(
+        diags.iter().any(|d| {
+            d.code == codes::E_WRONG_TYPE
+                && d.path
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with("request.presets"))
+        }),
+        "a preset must be an object, got: {diags:?}"
+    );
+}

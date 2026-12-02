@@ -1,0 +1,20 @@
+# The fixture's graph, declared so `validate` checks every variable set against
+# it. Only input positions are validated: `email`, `password`, `id`.
+type Query {
+  projects: [Project!]!
+  project(id: ID!): Project
+}
+
+type Project {
+  id: ID!
+  name: String!
+}
+
+type Mutation {
+  login(email: String!, password: String!): LoginPayload!
+}
+
+type LoginPayload {
+  token: String!
+  project: Project
+}

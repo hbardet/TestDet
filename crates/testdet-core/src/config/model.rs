@@ -57,6 +57,51 @@ impl Deref for Version {
     }
 }
 
+/// One value or a list of them, written either way in YAML/JSON.
+///
+/// Used for `graphqlSchema`, which accepts a single path or a list of paths.
+/// The list form is the canonical one: `Many(vec![])` is the default, so an
+/// omitted key serialises back as an omitted key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum OneOrMany<T> {
+    /// A single value.
+    One(T),
+    /// A list of values.
+    Many(Vec<T>),
+}
+
+impl<T> Default for OneOrMany<T> {
+    fn default() -> Self {
+        Self::Many(Vec::new())
+    }
+}
+
+impl<T> OneOrMany<T> {
+    /// Iterate the values, whichever form was written.
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        let slice: &[T] = match self {
+            Self::One(value) => std::slice::from_ref(value),
+            Self::Many(values) => values,
+        };
+        slice.iter()
+    }
+
+    /// Whether no value is present.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::One(_) => false,
+            Self::Many(values) => values.is_empty(),
+        }
+    }
+}
+
+/// `skip_serializing_if` for an empty [`OneOrMany`].
+pub fn one_or_many_is_empty<T>(value: &OneOrMany<T>) -> bool {
+    value.is_empty()
+}
+
 /// A map of header name to value.
 ///
 /// `Some(v)` sets the header to `v`; `None` (a `null` in YAML) means "unset
@@ -83,6 +128,10 @@ pub struct Manifest {
     /// Defaults to `/graphql`, so a manifest may omit it.
     #[serde(default = "default_graphql_path")]
     pub graphql_path: String,
+    /// `graphqlSchema`, one SDL file or a list of them, resolved against the
+    /// config directory. Optional: without it variables are not type-checked.
+    #[serde(default, skip_serializing_if = "one_or_many_is_empty")]
+    pub graphql_schema: OneOrMany<String>,
     /// `baseUrl`, shorthand for a single generated `local` environment (§7.5).
     pub base_url: Option<String>,
     /// `defaults`

@@ -68,6 +68,10 @@ pub struct GraphqlRequest {
     /// `variables`, the GraphQL payload sent inside `{"query", "variables"}`.
     #[serde(default)]
     pub variables: BTreeMap<String, serde_json::Value>,
+    /// `presets`, named complete variable sets. A chosen preset replaces
+    /// `variables` on the wire; the two never merge.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub presets: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
     /// `headers`
     #[serde(default)]
     pub headers: HeaderMap,

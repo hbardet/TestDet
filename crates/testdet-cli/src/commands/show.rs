@@ -105,6 +105,19 @@ fn render_operation(operation: &Operation) -> String {
     if !operation.tags.is_empty() {
         out.push_str(&format!("  tags: {}\n", operation.tags.join(", ")));
     }
+    if let Request::Graphql(request) = &operation.request
+        && !request.presets.is_empty()
+    {
+        out.push_str(&format!(
+            "  presets: {}\n",
+            request
+                .presets
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     out
 }
 

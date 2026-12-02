@@ -56,6 +56,7 @@ fn resolved_for(
         default_login: default_login.map(str::to_string),
         operation_files: BTreeMap::new(),
         documents: BTreeMap::new(),
+        graphql_schema: None,
     };
 
     Arc::new(resolve(&config, None, &[]).expect("fixture config resolves"))

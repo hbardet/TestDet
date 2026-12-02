@@ -63,6 +63,8 @@ async fn run_cli(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
         command.env_remove("TESTDET_RUN_MISSING");
         command.env_remove("LEAKY_TOKEN");
         command.env_remove("USERS_ONLY_PASSWORD");
+        command.env_remove("TESTDET_PRESET_ALICE");
+        command.env_remove("TESTDET_PRESET_BOB");
         for (key, value) in &envs {
             command.env(key, value);
         }
@@ -1018,5 +1020,324 @@ async fn f14_an_unjoinable_path_exits_one_and_sends_nothing() {
             .expect("recorded")
             .is_empty(),
         "a failed join never falls back to the base URL"
+    );
+}
+
+/// A `kind: graphql` operation with a `query`, a `variables` block and an
+/// optional `presets` block, the last two given as already-indented YAML.
+fn graphql_op(id: &str, query: &str, variables: &str, presets: &str) -> String {
+    let query = query
+        .lines()
+        .map(|line| format!("    {line}\n"))
+        .collect::<String>();
+    let mut out = format!("id: {id}\nrequest:\n  kind: graphql\n  query: |\n{query}");
+    if !variables.is_empty() {
+        out.push_str("  variables:\n");
+        out.push_str(variables);
+    }
+    if !presets.is_empty() {
+        out.push_str("  presets:\n");
+        out.push_str(presets);
+    }
+    out
+}
+
+/// Mount a 200 `{"data": {}}` for every GraphQL POST.
+async fn respond_graphql(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": {} })))
+        .mount(server)
+        .await;
+}
+
+/// The `variables` object of the last GraphQL request the server received.
+async fn graphql_variables(server: &MockServer) -> Value {
+    let requests = server
+        .received_requests()
+        .await
+        .expect("the server records");
+    let request = requests.last().expect("one GraphQL request");
+    let body: Value = serde_json::from_slice(&request.body).expect("the body is JSON");
+    body.get("variables").cloned().expect("variables are sent")
+}
+
+const PRESET_QUERY: &str = "query Q($id: ID!) { q }";
+
+#[tokio::test]
+async fn a_preset_replaces_the_default_variables() {
+    let server = MockServer::start().await;
+    respond_graphql(&server).await;
+
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "testdet/testdet.yaml",
+        &manifest(&server.uri()),
+    );
+    write(
+        root.path(),
+        "testdet/ops/user.yaml",
+        &graphql_op(
+            "user",
+            PRESET_QUERY,
+            "    id: \"1\"\n    extra: true\n",
+            "    bob:\n      id: \"2\"\n",
+        ),
+    );
+
+    let output = run_cli(root.path(), &["run", "user", "--preset", "bob"], &[]).await;
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        graphql_variables(&server).await,
+        serde_json::json!({ "id": "2" }),
+        "a preset is complete: the default keys are dropped, never merged"
+    );
+}
+
+#[tokio::test]
+async fn preset_values_reach_the_wire_unchanged() {
+    let server = MockServer::start().await;
+    respond_graphql(&server).await;
+
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "testdet/testdet.yaml",
+        &manifest(&server.uri()),
+    );
+    write(
+        root.path(),
+        "testdet/ops/user.yaml",
+        &graphql_op(
+            "user",
+            PRESET_QUERY,
+            "",
+            "    bob:\n      id: \"2\"\n      filter:\n        tag: x\n",
+        ),
+    );
+
+    let output = run_cli(root.path(), &["run", "user", "--preset", "bob"], &[]).await;
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        graphql_variables(&server).await,
+        serde_json::json!({ "id": "2", "filter": { "tag": "x" } })
+    );
+}
+
+#[tokio::test]
+async fn var_still_overrides_a_templated_preset_value() {
+    let server = MockServer::start().await;
+    respond_graphql(&server).await;
+
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "testdet/testdet.yaml",
+        &manifest(&server.uri()),
+    );
+    write(
+        root.path(),
+        "testdet/ops/user.yaml",
+        &graphql_op(
+            "user",
+            PRESET_QUERY,
+            "",
+            "    bob:\n      id: \"{{var.id}}\"\n",
+        ),
+    );
+
+    let output = run_cli(
+        root.path(),
+        &["run", "user", "--preset", "bob", "--var", "id=7"],
+        &[],
+    )
+    .await;
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        graphql_variables(&server).await,
+        serde_json::json!({ "id": "7" })
+    );
+}
+
+#[tokio::test]
+async fn a_missing_preset_fails_before_any_request() {
+    let server = MockServer::start().await;
+    respond_graphql(&server).await;
+
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "testdet/testdet.yaml",
+        &manifest(&server.uri()),
+    );
+    write(
+        root.path(),
+        "testdet/ops/one.yaml",
+        &graphql_op(
+            "one",
+            PRESET_QUERY,
+            "    id: \"1\"\n",
+            "    bob:\n      id: \"2\"\n",
+        ),
+    );
+    write(
+        root.path(),
+        "testdet/ops/two.yaml",
+        &graphql_op("two", PRESET_QUERY, "    id: \"1\"\n", ""),
+    );
+
+    let output = run_cli(root.path(), &["run", "one", "two", "--preset", "bob"], &[]).await;
+
+    assert_eq!(output.status.code(), Some(1));
+    let diagnostics = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(
+        diagnostics.contains("E_UNKNOWN_PRESET") && diagnostics.contains("`two`"),
+        "the diagnostic names the operation: {diagnostics}"
+    );
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("recorded")
+            .is_empty(),
+        "a missing preset fails before the first request"
+    );
+}
+
+#[tokio::test]
+async fn a_preset_on_an_http_operation_is_rejected() {
+    let server = MockServer::start().await;
+    respond_ok(&server).await;
+
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "testdet/testdet.yaml",
+        &manifest(&server.uri()),
+    );
+    write(
+        root.path(),
+        "testdet/ops/echo.yaml",
+        &http_op("echo", "/echo", ""),
+    );
+
+    let output = run_cli(root.path(), &["run", "echo", "--preset", "bob"], &[]).await;
+
+    assert_eq!(output.status.code(), Some(1));
+    let diagnostics = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(
+        diagnostics.contains("E_UNKNOWN_PRESET"),
+        "an HTTP operation cannot carry a preset: {diagnostics}"
+    );
+    assert_eq!(count(&server, "/echo").await, 0);
+}
+
+#[tokio::test]
+async fn without_the_preset_flag_the_default_variables_are_sent() {
+    let server = MockServer::start().await;
+    respond_graphql(&server).await;
+
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "testdet/testdet.yaml",
+        &manifest(&server.uri()),
+    );
+    write(
+        root.path(),
+        "testdet/ops/user.yaml",
+        &graphql_op(
+            "user",
+            PRESET_QUERY,
+            "    id: \"1\"\n",
+            "    bob:\n      id: \"2\"\n",
+        ),
+    );
+
+    let output = run_cli(root.path(), &["run", "user"], &[]).await;
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        graphql_variables(&server).await,
+        serde_json::json!({ "id": "1" })
+    );
+}
+
+#[tokio::test]
+async fn a_preset_works_without_a_declared_schema() {
+    let server = MockServer::start().await;
+    respond_graphql(&server).await;
+
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "testdet/testdet.yaml",
+        &manifest(&server.uri()),
+    );
+    write(
+        root.path(),
+        "testdet/ops/user.yaml",
+        &graphql_op("user", PRESET_QUERY, "", "    bob:\n      id: \"2\"\n"),
+    );
+
+    let output = run_cli(root.path(), &["run", "user", "--preset", "bob"], &[]).await;
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        graphql_variables(&server).await,
+        serde_json::json!({ "id": "2" }),
+        "without a `graphqlSchema` a preset is still sent as written"
+    );
+}
+
+#[tokio::test]
+async fn a_preset_only_requires_the_secrets_it_references() {
+    let server = MockServer::start().await;
+    respond_graphql(&server).await;
+
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "testdet/testdet.yaml",
+        &format!(
+            "version: 1\nname: run-api\ncollections: [ops]\ndefaultEnvironment: local\n\
+             environments:\n  local:\n    baseUrl: {}\n    secrets:\n      source: env\n",
+            server.uri()
+        ),
+    );
+    write(
+        root.path(),
+        "testdet/secrets/local.yaml",
+        "TESTDET_PRESET_ALICE:\n  description: alice\n\
+         TESTDET_PRESET_BOB:\n  description: bob\n",
+    );
+    write(
+        root.path(),
+        "testdet/ops/user.yaml",
+        &graphql_op(
+            "user",
+            "query Q($id: ID!, $password: String!) { q }",
+            "    id: \"0\"\n    password: \"default\"\n",
+            "    alice:\n      id: \"1\"\n      password: \"{{env.TESTDET_PRESET_ALICE}}\"\n\
+             \x20   bob:\n      id: \"2\"\n      password: \"{{env.TESTDET_PRESET_BOB}}\"\n",
+        ),
+    );
+
+    let output = run_cli(
+        root.path(),
+        &["run", "user", "--preset", "alice"],
+        &[("TESTDET_PRESET_ALICE", "alice-secret")],
+    )
+    .await;
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        graphql_variables(&server).await,
+        serde_json::json!({ "id": "1", "password": "alice-secret" }),
+        "the unselected preset's secret is not required"
     );
 }

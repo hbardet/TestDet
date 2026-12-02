@@ -20,6 +20,7 @@ version: 1
 name: my-api
 baseUrl: https://api.example.test/
 collections: [collections]
+graphqlSchema: ./schema.graphql
 defaultEnvironment: local
 environments:
   local: { secrets: { source: dotenv, file: secrets/local.yaml } }
@@ -31,6 +32,35 @@ request per file, its `id` matching the file stem. A `users.yaml` beside the
 manifest declares sessions; `secrets/<env>.yaml` declares variables. The worked
 example is `tests/fixtures/e2e/testdet/`: a GraphQL login that captures a token,
 a query that spends it, and a REST read that puts a captured value in its path.
+
+### GraphQL variables and presets
+
+`graphqlSchema` takes one SDL path or a list of them (merged; a type declared
+twice is an error), resolved against the config directory. With a schema,
+`validate` checks every GraphQL variable set against the types the query
+declares: unknown names, missing non-null values and wrong types are errors
+(`E_GRAPHQL_VARIABLE_UNKNOWN`, `E_GRAPHQL_VARIABLE_MISSING`,
+`E_GRAPHQL_VARIABLE_TYPE`). A value containing `{{` is a template and is
+skipped, and a query containing `{{` is not parsed locally (the engine fills it
+in at send time), so its variables are unchecked; `extend` definitions are
+rejected. Without a schema the check is skipped.
+
+```yaml
+request:
+  kind: graphql
+  query: |
+    query Projects($filter: Filter) { projects(filter: $filter) { id } }
+  variables: { filter: { tag: new } }
+  presets:
+    alice: { filter: { tag: alice } }
+    bob: { filter: { tag: bob, limit: 5 } }
+```
+
+A preset is a **complete** variable set: `--preset bob` replaces `variables`
+for that run and never merges into it, so each preset repeats every name it
+needs. Unknown preset names fail before anything is sent (`E_UNKNOWN_PRESET`).
+Only the secrets the run actually sends are required, so with `--preset bob` an
+unset secret that only another preset references does not fail the run.
 
 ## validate
 
@@ -56,6 +86,10 @@ hint: known captures: `projectId`, `token`
 $ testdet run --all --format json --no-body | sed -n 2p
 {"operation":"projects","user":null,"request":{"method":"POST","url":"http://127.0.0.1:8735/graphql","headers":[["Authorization","Bearer <CAPTURE_TOKEN>-CENSORED"]],"body_size":97},"status":200,"headers":[["server","BaseHTTP/0.6 Python/3.14.9"],["date","Wed, 25 Nov 2026 12:15:03 GMT"],["content-type","application/json"],["content-length","59"]],"cookies":[],"body":"eyJkYXRhIjp7InByb2plY3RzIjpbeyJpZCI6IjxDQVBUVVJFX1BST0pFQ1RJRD4tQ0VOU09SRUQiLCJuYW1lIjoiRGVtbyJ9XX19","body_retained":true,"body_size":59,"graphql_errors":[],"timing":{"total":1,"connect":null,"ttfb":null},"transport_error":null,"envelope":"ok"}
 ```
+
+`--preset <name>` runs each selected GraphQL operation with that preset instead of
+its default `variables`; a selected operation without it is a config error and
+nothing runs.
 
 Select by id, `--tag`, or `--all` (id order); `--user` picks a session. Every
 selected operation runs and the exit code is the worst outcome. `--format json`
@@ -109,14 +143,22 @@ ticket as the TUI is to screen-share; nothing is written to the config directory
 | Key | Action |
 |---|---|
 | `Enter` | run the selected operation |
-| `Esc` | cancel the run in flight |
+| `Esc` | cancel the run in flight; close the variable editor when it is open |
 | `u` | switch user |
 | `e` | switch environment |
+| `v` | open the GraphQL variable editor |
 | `s` | store the selected response node as a variable |
 | `c` | collapse / expand the selected tree |
 | `Tab` / `BackTab` | switch tab |
 | `/` | filter |
 | `q` | quit |
+
+The variable editor sits under the query once a GraphQL operation is selected:
+`Enter` edits the selected value, `a` adds, `d` deletes, `p` picks a preset,
+`Ctrl-R` runs the current set, `Esc` discards. Values are strict JSON (a string
+needs its quotes) and are validated live against `graphqlSchema`; a set is a
+scratch copy that is never written back, and `Enter` in the operation tree keeps
+running the operation's own `variables`.
 
 ## Why this YAML parser
 

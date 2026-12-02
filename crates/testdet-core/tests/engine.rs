@@ -52,6 +52,7 @@ fn resolved(base_url: &str, retries: u32) -> Arc<Resolved> {
         default_login: None,
         operation_files: BTreeMap::new(),
         documents: BTreeMap::new(),
+        graphql_schema: None,
     };
 
     Arc::new(resolve(&config, None, &[]).expect("fixture config resolves"))
@@ -85,6 +86,7 @@ fn bare_graphql_op(id: &str) -> Operation {
             query: "query { viewer { id } }".to_string(),
             operation_name: None,
             variables: BTreeMap::new(),
+            presets: Default::default(),
             headers: Default::default(),
         },
         json!({}),
@@ -144,6 +146,7 @@ async fn posts_a_graphql_envelope_with_query_variables_and_operation_name() {
             query: QUERY.to_string(),
             operation_name: Some("Q".to_string()),
             variables,
+            presets: Default::default(),
             headers: Default::default(),
         },
         json!({ "n": 7 }),
@@ -296,6 +299,7 @@ async fn the_request_echo_carries_the_final_headers_after_all_merges() {
             query: "query { viewer { id } }".to_string(),
             operation_name: None,
             variables: BTreeMap::new(),
+            presets: Default::default(),
             headers,
         },
         json!({ "token": "s3cr3t-token" }),
