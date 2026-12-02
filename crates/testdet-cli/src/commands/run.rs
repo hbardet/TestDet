@@ -25,6 +25,7 @@ use testdet_core::redact::redactor_for;
 use testdet_core::secrets::required_vars_for;
 use testdet_core::session::{SessionStore, execute_for_user};
 
+use crate::commands::working_directory;
 use crate::exit::Exit;
 use crate::format::Format;
 
@@ -65,14 +66,9 @@ pub struct RunArgs {
 /// unset-secret preflight all happen before the first request, so a config or
 /// usage problem never reaches the wire.
 pub fn run(args: RunArgs) -> (Exit, String) {
-    let cwd = match std::env::current_dir() {
+    let cwd = match working_directory() {
         Ok(cwd) => cwd,
-        Err(error) => {
-            return (
-                Exit::Internal,
-                format!("internal error: could not read the current directory: {error}\n"),
-            );
-        }
+        Err(failure) => return failure,
     };
 
     // `run` has no `--config` in §7.15: the config is discovered by walking up
