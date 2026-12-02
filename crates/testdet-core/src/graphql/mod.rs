@@ -5,6 +5,11 @@
 //! parser's AST borrows its source, so nothing borrowed is stored.
 
 pub mod schema;
+pub mod variables;
+
+pub use variables::{
+    ProblemKind, QueryError, VariableDef, VariableProblem, validate_variables, variable_definitions,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -18,6 +23,16 @@ pub enum TypeRef {
     List(Box<TypeRef>),
     /// `Inner!`.
     NonNull(Box<TypeRef>),
+}
+
+impl std::fmt::Display for TypeRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Named(name) => f.write_str(name),
+            Self::List(inner) => write!(f, "[{inner}]"),
+            Self::NonNull(inner) => write!(f, "{inner}!"),
+        }
+    }
 }
 
 /// One field of an input object.
