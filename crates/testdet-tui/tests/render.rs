@@ -71,6 +71,25 @@ impl Sandbox {
              \x20   secret:\n\
              \x20     id: bob-token\n",
         );
+        // A wide variable set, for the scrolling case.
+        let mut variables = String::new();
+        for index in 1..=10 {
+            variables.push_str(&format!("\x20   v{index:02}: {index}\n"));
+        }
+        sandbox.write(
+            "testdet/users/wide.yaml",
+            &format!(
+                "id: wide\n\
+                 tags: [read]\n\
+                 request:\n\
+                 \x20 kind: graphql\n\
+                 \x20 query: |\n\
+                 \x20   query Wide($v01: Int, $v02: Int, $v03: Int, $v04: Int, $v05: Int, $v06: Int, $v07: Int, $v08: Int, $v09: Int, $v10: Int) {{\n\
+                 \x20     wide\n\
+                 \x20   }}\n\
+                 \x20 variables:\n{variables}"
+            ),
+        );
         sandbox.write(
             "testdet/users/create-user.yaml",
             "id: createUser\n\
@@ -97,7 +116,23 @@ impl Sandbox {
     /// The same fixture, with a schema declared so variable types are checked.
     fn with_schema(tag: &str) -> Self {
         let sandbox = Self::new(tag);
-        sandbox.write("testdet/schema.graphql", "input Unused { x: Int }\n");
+        sandbox.write(
+            "testdet/schema.graphql",
+            "input Filter { tag: String! limit: Int }\n",
+        );
+        // A typed-only operation: its variables exist only once the editor adds them.
+        sandbox.write(
+            "testdet/users/filter-user.yaml",
+            "id: filterUser\n\
+             description: Filter users\n\
+             tags: [read]\n\
+             request:\n\
+             \x20 kind: graphql\n\
+             \x20 query: |\n\
+             \x20   query FilterUser($filter: Filter) {\n\
+             \x20     users(filter: $filter) { id }\n\
+             \x20   }\n",
+        );
         sandbox.write(
             "testdet/testdet.yaml",
             "version: 1\n\
@@ -480,8 +515,14 @@ fn the_tui_does_no_io_of_its_own() {
 
 /// Select the `getUser` operation and open the editor with `v`.
 fn open_editor(app: &mut App) {
-    press(app, KeyCode::Down);
-    press(app, KeyCode::Down);
+    open_editor_on(app, 2);
+}
+
+/// Opens the editor on the `index`-th operation of the tree.
+fn open_editor_on(app: &mut App, index: usize) {
+    for _ in 0..index {
+        press(app, KeyCode::Down);
+    }
     assert_eq!(press(app, KeyCode::Char('v')), Action::None);
     assert!(
         render(app).contains("Variables — default"),
@@ -564,14 +605,21 @@ fn editor_marks_scratch_after_an_edit() {
 #[test]
 fn editor_marks_invalid_rows_red_and_lists_messages() {
     let (_sandbox, mut app) = schema_fixture();
-    open_editor(&mut app);
+    // The tree lists products first, then users: filterUser is the third row.
+    open_editor_on(&mut app, 2);
 
+    // An added variable, typed against the declared input type.
+    press(&mut app, KeyCode::Char('a'));
+    type_text(&mut app, "filter");
     press(&mut app, KeyCode::Enter);
-    for _ in 0..3 {
-        press(&mut app, KeyCode::Backspace);
-    }
-    type_text(&mut app, r#"{"nested": 1}"#);
+    type_text(&mut app, r#"{"tag": 5}"#);
     press(&mut app, KeyCode::Enter);
+
+    let text = render(&app);
+    assert!(
+        text.contains(r#"filter = {"tag":5}"#),
+        "the value is shown:\n{text}"
+    );
 
     let text = render(&app);
     assert!(text.contains("[!]"), "the invalid row is marked:\n{text}");
@@ -580,8 +628,8 @@ fn editor_marks_invalid_rows_red_and_lists_messages() {
         "the mark and its message are red:\n{text}"
     );
     assert!(
-        text.contains("expected `ID`"),
-        "the problem's message is listed:\n{text}"
+        text.contains("expected `String`"),
+        "the schema's type is reported:\n{text}"
     );
 }
 
@@ -639,8 +687,11 @@ fn preset_picker_lists_default_presets_and_none() {
     );
 }
 
+/// A preset value that is also a registered secret (`bob`'s token, see
+/// `fixture`) is censored, and pressing `Enter` on it opens an empty buffer:
+/// inspecting a row must not print the secret in clear.
 #[test]
-fn editor_redacts_values_except_active_edit() {
+fn editor_redacts_values_that_are_registered_secrets() {
     let (_sandbox, mut app) = fixture();
     open_editor(&mut app);
 
@@ -651,15 +702,56 @@ fn editor_redacts_values_except_active_edit() {
     let text = render(&app);
     assert!(
         !text.contains("bob-token"),
-        "a declared secret is censored in browse mode:\n{text}"
+        "a registered secret is censored in browse mode:\n{text}"
     );
     assert!(text.contains("CENSORED"), "the mask is shown:\n{text}");
 
     press(&mut app, KeyCode::Enter);
     let text = render(&app);
     assert!(
-        text.contains("bob-token"),
-        "the value being edited is visible:\n{text}"
+        !text.contains("bob-token"),
+        "editing a censored value starts from an empty buffer:\n{text}"
+    );
+    assert!(text.contains("id = _"), "the edit buffer is empty:\n{text}");
+
+    // Committing the untouched empty buffer keeps the secret and the source.
+    press(&mut app, KeyCode::Enter);
+    let text = render(&app);
+    assert!(!text.contains("bob-token"), "still censored:\n{text}");
+    assert!(text.contains("CENSORED"), "still masked:\n{text}");
+    assert!(
+        text.contains("Variables — preset: secret"),
+        "an untouched secret is not an edit:\n{text}"
+    );
+}
+
+/// A set taller than the block scrolls so the cursor stays visible.
+#[test]
+fn editor_scrolls_to_keep_a_late_selection_visible() {
+    let (_sandbox, mut app) = fixture();
+    // The tree lists products then users: listProducts, createUser, getUser, wide.
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Down);
+    }
+    press(&mut app, KeyCode::Char('v'));
+    let text = render(&app);
+    assert!(text.contains("Variables — default"), "{text}");
+    assert!(
+        text.contains("v01 = 1"),
+        "the first rows are visible:\n{text}"
+    );
+
+    for _ in 0..9 {
+        press(&mut app, KeyCode::Down);
+    }
+    let text = render(&app);
+    assert!(
+        text.contains("v10 = 10"),
+        "the cursor's row is visible:\n{text}"
+    );
+    assert!(
+        !text.contains("v1 = 1"),
+        "the window scrolled past the first row:\n{text}"
     );
 }
 

@@ -182,6 +182,10 @@ fn check_type(
     if contains_template(value) {
         return;
     }
+    // A null is legal in every nullable position: only `NonNull` rejects it.
+    if value.is_null() && !matches!(ty, TypeRef::NonNull(_)) {
+        return;
+    }
     match ty {
         TypeRef::NonNull(inner) => {
             if value.is_null() {
@@ -189,7 +193,7 @@ fn check_type(
                     kind: ProblemKind::Missing,
                     variable: Some(variable.to_string()),
                     path: path.clone(),
-                    message: format!("`{variable}` must not be null"),
+                    message: format!("`{}` must not be null", path.join(".")),
                     hint: None,
                 });
             } else {
@@ -314,7 +318,7 @@ fn check_object(
         match definition.fields.iter().find(|field| &field.name == key) {
             Some(field) => check_type(schema, &field.ty, field_value, variable, path, out),
             None => out.push(VariableProblem {
-                kind: ProblemKind::Type,
+                kind: ProblemKind::Unknown,
                 variable: Some(variable.to_string()),
                 path: path.clone(),
                 message: format!("field `{key}` is not defined on input `{name}`"),

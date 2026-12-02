@@ -305,9 +305,7 @@ fn check_per_user_logins(config: &Config, out: &mut Diagnostics) {
 /// No schema configured skips the variable checks entirely: without one there
 /// is nothing to check against, and guessing types would reject valid files.
 fn check_graphql_variables(config: &Config, out: &mut Diagnostics) {
-    let Some(schema) = &config.graphql_schema else {
-        return;
-    };
+    let schema = config.graphql_schema.as_ref();
     for (id, operation) in &config.operations {
         let Request::Graphql(request) = &operation.request else {
             continue;
@@ -347,6 +345,10 @@ fn check_graphql_variables(config: &Config, out: &mut Diagnostics) {
                 continue;
             }
         };
+        // A query is checkable without a schema; the variables are not.
+        let Some(schema) = schema else {
+            continue;
+        };
 
         check_variable_set(
             config,
@@ -366,7 +368,7 @@ fn check_graphql_variables(config: &Config, out: &mut Diagnostics) {
                     severity: Severity::Error,
                     file: file.clone(),
                     span: span_for_reference(config, &file, &path),
-                    path: Some(path.clone()),
+                    path: Some("request.presets".to_string()),
                     message: format!("operation `{id}` declares a preset with an empty name"),
                     hint: Some("preset names are the `--preset` values".to_string()),
                 });

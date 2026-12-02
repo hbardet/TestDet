@@ -58,6 +58,9 @@ request:
 A preset is a **complete** variable set: `--preset bob` replaces `variables`
 for that run and never merges into it, so each preset repeats every name it
 needs. Unknown preset names fail before anything is sent (`E_UNKNOWN_PRESET`).
+A secret referenced from a preset counts as required by the whole operation, so
+a declared-but-unset `{{env.X}}` fails the run even when that preset is not the
+one selected.
 
 ## validate
 
@@ -140,7 +143,7 @@ ticket as the TUI is to screen-share; nothing is written to the config directory
 | Key | Action |
 |---|---|
 | `Enter` | run the selected operation |
-| `Esc` | cancel the run in flight |
+| `Esc` | cancel the run in flight; close the variable editor when it is open |
 | `u` | switch user |
 | `e` | switch environment |
 | `v` | open the GraphQL variable editor |

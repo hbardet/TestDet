@@ -186,10 +186,10 @@ pub fn apply_preset(
                 span: None,
                 path: None,
                 message: format!(
-                    "operation `{}` uses GraphQL presets but is an HTTP request",
+                    "`--preset` was given but operation `{}` is an HTTP request",
                     operation.id
                 ),
-                hint: Some("drop `--preset` or select a GraphQL operation".to_string()),
+                hint: Some("presets only apply to GraphQL operations: drop `--preset`".to_string()),
             });
             continue;
         };

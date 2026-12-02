@@ -465,14 +465,23 @@ impl App {
 
     /// Open the selected row's value for editing, as JSON text.
     pub(crate) fn start_edit_value(&mut self) {
-        let Some(editor) = self.editor.as_mut() else {
+        let Some(buffer) = self
+            .editor
+            .as_ref()
+            .and_then(|editor| editor.selected_value_text())
+        else {
+            self.status = Some("nothing to edit: press `a` to add a variable".to_string());
             return;
         };
-        match editor.selected_value_text() {
-            Some(buffer) => editor.mode = EditorMode::EditValue { buffer },
-            None => {
-                self.status = Some("nothing to edit: press `a` to add a variable".to_string());
-            }
+        // A censored value must not become readable by pressing Enter: open an
+        // empty buffer instead, and a commit of it keeps the value unchanged.
+        let buffer = if self.scrub(&buffer) == buffer {
+            buffer
+        } else {
+            String::new()
+        };
+        if let Some(editor) = self.editor.as_mut() {
+            editor.mode = EditorMode::EditValue { buffer };
         }
     }
 

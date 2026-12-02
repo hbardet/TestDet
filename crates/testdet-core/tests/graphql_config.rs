@@ -347,7 +347,24 @@ fn empty_preset_name_is_reported() {
         "one empty preset name, got {:?}",
         code_list(&diagnostics)
     );
-    assert_eq!(hits[0].path.as_deref(), Some("request.presets."));
+    assert_eq!(hits[0].path.as_deref(), Some("request.presets"));
+}
+
+/// A query that does not parse is a config error with or without a schema.
+#[test]
+fn query_parse_error_is_reported_without_a_schema() {
+    let (_root, _config, diagnostics) = load(
+        "",
+        &operation(
+            "query Broken($id: ID! { user(id: $id) { id } }",
+            "    id: \"1\"\n",
+            "",
+        ),
+    );
+
+    let hits = with_code(&diagnostics, codes::E_GRAPHQL_QUERY);
+    assert_eq!(hits.len(), 1, "got {:?}", code_list(&diagnostics));
+    assert_eq!(hits[0].path.as_deref(), Some("request.query"));
 }
 
 #[test]

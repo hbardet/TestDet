@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 
 use serde_json::json;
 use testdet_core::graphql::{
-    GraphqlSchema, QueryError, VariableProblem, validate_variables, variable_definitions,
+    GraphqlSchema, ProblemKind, QueryError, VariableProblem, validate_variables,
+    variable_definitions,
 };
 
 const SCHEMA: &str = r#"
@@ -234,5 +235,57 @@ fn problems_are_sorted_by_path() {
             vec!["m".to_string()],
             vec!["z".to_string()],
         ]
+    );
+}
+
+/// `null` is a value for every nullable position: GraphQL allows it, so the
+/// validator must not report it.
+#[test]
+fn null_is_legal_for_every_nullable_position() {
+    let query = "query ($id: ID, $role: Role, $filter: Filter, $ids: [ID]) { a }";
+    let problems = validate(
+        query,
+        json!({"id": null, "role": null, "filter": null, "ids": null}),
+    );
+    assert!(
+        problems.is_empty(),
+        "a nullable null is legal, got {problems:?}"
+    );
+}
+
+#[test]
+fn null_inside_a_list_is_legal_when_the_item_is_nullable() {
+    let query = "query ($ids: [ID]) { a }";
+    assert!(validate(query, json!({"ids": ["1", null, "3"]})).is_empty());
+}
+
+#[test]
+fn null_for_a_nested_non_null_names_the_field() {
+    let problems = validate(
+        "query ($filter: Filter) { a }",
+        json!({"filter": {"tag": null}}),
+    );
+    assert_eq!(
+        paths(&problems),
+        [vec!["filter".to_string(), "tag".to_string()]]
+    );
+    assert!(
+        problems[0].message.contains("filter.tag"),
+        "the message names the level that is null, got: {}",
+        problems[0].message
+    );
+}
+
+#[test]
+fn unknown_input_field_uses_the_unknown_kind() {
+    let problems = validate(
+        "query ($filter: Filter) { a }",
+        json!({"filter": {"tag": "x", "nope": 1}}),
+    );
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(problems[0].kind, ProblemKind::Unknown);
+    assert_eq!(
+        problems[0].path,
+        vec!["filter".to_string(), "nope".to_string()]
     );
 }

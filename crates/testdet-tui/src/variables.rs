@@ -18,7 +18,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
 use testdet_core::graphql::{
-    GraphqlSchema, VariableDef, VariableProblem, validate_variables, variable_definitions,
+    GraphqlSchema, QueryError, VariableDef, VariableProblem, validate_variables,
+    variable_definitions,
 };
 use testdet_core::operation::model::GraphqlRequest;
 use testdet_core::serde_json::Value;
@@ -115,12 +116,16 @@ impl VariableEditor {
         let (defined, query_error) =
             match variable_definitions(&request.query, request.operation_name.as_deref()) {
                 Ok(defined) => (defined, None),
-                Err(_) => (
-                    Vec::new(),
-                    Some(format!(
-                        "`{operation}`: cannot read the query's variables; fix the query first"
-                    )),
-                ),
+                Err(error) => {
+                    let reason = match error {
+                        QueryError::Parse(_) => "the query does not parse",
+                        QueryError::NoOperation => "the query declares no operation",
+                        QueryError::Ambiguous => {
+                            "the query declares several operations: set `operationName`"
+                        }
+                    };
+                    (Vec::new(), Some(format!("`{operation}`: {reason}")))
+                }
             };
         Self {
             operation: operation.to_string(),
@@ -221,6 +226,12 @@ impl VariableEditor {
         match self.mode.clone() {
             EditorMode::Browse => Ok(()),
             EditorMode::EditValue { buffer } => {
+                // An empty buffer is what a censored value opens with: closing
+                // the edit keeps the secret instead of clearing it.
+                if buffer.is_empty() {
+                    self.mode = EditorMode::Browse;
+                    return Ok(());
+                }
                 let value = parse_value(&buffer)?;
                 let index = self.selected;
                 if let Some(row) = self.rows.get_mut(index) {
@@ -294,7 +305,10 @@ pub(crate) fn draw(app: &crate::App, frame: &mut Frame<'_>, area: Rect) {
             Style::default().fg(Color::DarkGray),
         )));
     }
-    for index in 0..editor.rows.len() {
+    // Only the rows that fit: the cursor stays visible and the tail scrolls.
+    let visible = usize::from(visible_rows(editor));
+    let first = (editor.selected + 1).saturating_sub(visible);
+    for index in first..(first + visible).min(editor.rows.len()) {
         lines.push(row_line(app, editor, index));
     }
     lines.push(Line::from(""));
@@ -316,6 +330,15 @@ pub(crate) fn height(editor: &VariableEditor) -> u16 {
     };
     // rows + footer + the blank line between them + two borders
     rows.saturating_add(footer).saturating_add(3).clamp(4, 12)
+}
+
+/// How many rows fit above the footer.
+fn visible_rows(editor: &VariableEditor) -> u16 {
+    height(editor).saturating_sub(2).saturating_sub(
+        u16::try_from(footer_lines(editor).len())
+            .unwrap_or(u16::MAX)
+            .saturating_add(1),
+    )
 }
 
 /// One row: marker, name, and its value as compact JSON.
